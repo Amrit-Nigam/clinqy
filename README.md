@@ -432,14 +432,14 @@ By default Clinqy runs on the Claude Code CLI with your Claude login. To switch 
 | Ollama | `PROVIDER=ollama` and `LOCAL_MODEL=qwen3-vl` |
 | Any OpenAI-compatible server | `PROVIDER=openai-compatible`, `OPENAI_BASE_URL=…`, `OPENAI_COMPATIBLE_API_KEY=…` and `LOCAL_MODEL=…` |
 
-On macOS, Codex also has an opt-in persistent transport:
+On macOS, Codex uses a persistent app-server transport by default:
 
 ```bash
 PROVIDER=codex-cli
-CODEX_TRANSPORT=app-server
+# CODEX_TRANSPORT=app-server   (default; `exec` for the per-turn compatibility transport)
 ```
 
-This uses the installed Codex CLI's existing sign-in and one live, ephemeral conversation per Clinqy session. Each turn sends only its new input and screenshot. Clinqy's outer harness executes actions; the embedded Codex process has no execution environments, inherited MCP servers are explicitly disabled, and app/plugin, shell, browser and computer tools are disabled. The adapter checks effective restrictions before inference and refuses incompatible configurations. It was checked against Codex CLI 0.165.0. The [official app-server protocol](https://learn.chatgpt.com/docs/app-server) changes over time, so this transport remains opt-in. Leave `CODEX_TRANSPORT` unset or choose `exec` for the existing per-turn compatibility transport.
+This uses the installed Codex CLI's existing sign-in and one live, ephemeral conversation per Clinqy session. Each turn sends only its new input and screenshot. Clinqy's outer harness executes actions; the embedded Codex process has no execution environments, inherited MCP servers are explicitly disabled, and app/plugin, shell, browser and computer tools are disabled. The adapter checks effective restrictions before inference and refuses incompatible configurations. It was checked against Codex CLI 0.165.0 and 0.169.0. The [official app-server protocol](https://learn.chatgpt.com/docs/app-server) changes over time: with `CODEX_TRANSPORT` unset, a CLI that fails the startup checks (before any inference) falls back to `exec` for that session; set `CODEX_TRANSPORT=app-server` to get the error instead, or `exec` to always use the per-turn transport, which starts `codex exec` again every turn and is several times slower.
 
 An interrupted, timed-out or disconnected app-server turn is **never replayed or automatically retried through exec**. Start a new task after checking its outcome. `zsh tests/codex-session.sh` exercises a local fake process, including blocked pipes and cancellation, without calling a model. Set `CLINQY_CODEX_PREFLIGHT=/absolute/path/to/codex` when running that test to additionally check the installed CLI's configuration and thread restrictions; this preflight creates no inference turn and changes no sign-in settings.
 
@@ -486,6 +486,7 @@ Optional `KEY=value` lines in `~/.config/clinqy/env` (start from [`env.example`]
 | `CLAUDE_PATH` · `AGY_PATH` · `CODEX_PATH` | auto-detected | Path to each CLI |
 | `CLAUDE_MODEL` / `AGY_MODEL` | `sonnet` | Model for the agent (any provider) |
 | `CODEX_MODEL` (macOS) | Codex default | Optional explicit model ID for Codex CLI |
+| `CODEX_FAST_MODEL` (macOS) | `gpt-6-luna` | The Codex model `FAST_MODEL=haiku` maps to (the CLI default is its largest model). The helper is off when it equals `CODEX_MODEL` |
 | `CLAUDE_EFFORT` / `AGY_EFFORT` | `low` | `low` is noticeably faster per step. On `agy` it applies only to a Gemini `AGY_MODEL` (where it overrides a `-low`/`-medium`/`-high` suffix); its Claude ids (`sonnet`, `opus`) take no effort, and the helper has `FAST_EFFORT` |
 | `VOICE_LANGUAGE` | `auto` | `auto` (the Mac's language), `en`, `hinglish`, `hi`, or a locale like `en-GB` (the menu setting wins) |
 | `VOICE_MODEL` | `speech` | Mac: which of Apple's models hears languages both cover, `speech` (SpeechTranscriber) or `dictation` (DictationTranscriber, the system Dictation's). Hindi always uses `dictation` |

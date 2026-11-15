@@ -162,8 +162,13 @@ enum Provider: String, CaseIterable {
         // --effort; the Claude ids refuse it) as the fast helper. gemini-3.1-pro, the old "opus", isn't a model agy knows.
         case .agyCLI: return ["gemini-3.8-flash", "claude-sonnet-4-6", "claude-opus-4-6-thinking"][tier]
         case .claudeCLI: return alias == "haiku" ? "claude-haiku-5-5" : name
-        // The CLIs pick their own default model for your account; only an explicit model id is passed on.
-        case .codexCLI: return ""
+        // The CLIs pick their own default model for your account; only an explicit model id is passed on. The fast
+        // helper is the exception: the CLI default is the account's largest model (gpt-6.1-sol), which made every
+        // "fast" step slower than the lead. CODEX_FAST_MODEL overrides the small tier.
+        case .codexCLI:
+            guard alias == "haiku" else { return "" }
+            let fast = Config.value("CODEX_FAST_MODEL")?.trimmingCharacters(in: .whitespaces) ?? ""
+            return fast.isEmpty ? "gpt-6-luna" : fast
         case .anthropic: return ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"][tier]
         case .openrouter: return ["anthropic/claude-haiku-5.5", "anthropic/claude-sonnet-5.5", "anthropic/claude-opus-5.5"][tier]
         case .openai: return ["gpt-5.6-luna", "gpt-5.6-terra", "gpt-5.6-sol"][tier]
@@ -210,8 +215,14 @@ final class APIChat: @unchecked Sendable {
     /// The reasoning effort that was asked for (argument or configuration); nil when none was, so a CLI's own default stands.
     private let requestedEffort: String?
     private let requestedModel: String
-    private let transport: String
+    private var transport: String
     private let codexServer: CodexAppServer?
+    /// CODEX_TRANSPORT was set, so a failing app-server is reported rather than swapped for exec.
+    private let transportExplicit: Bool
+    /// Starts the app-server thread with the full rules as soon as the session exists (Brain keeps one warm), so the
+    /// first turn finds Codex already holding the context instead of paying ~2 s of launch, checks and thread setup.
+    /// Startup only: no inference, so a failure here can still fall back to exec without repeating a turn.
+    private var codexPrimed: Task<Void, Error>?
     private let lock = NSLock()
     private var turns: [Turn] = []
     private var inFlight: Task<String, Error>?
@@ -239,7 +250,12 @@ final class APIChat: @unchecked Sendable {
         requestedEffort = asked.map { $0.lowercased() }.flatMap { $0.isEmpty ? nil : $0 }
         requestedModel = model
         self.effort = (asked ?? "low").lowercased()
-        let transport = (Config.value("CODEX_TRANSPORT") ?? "exec").lowercased()
+        // App-server by default: one live thread, so a turn costs ~2 s instead of a fresh `codex exec` (~8 s) that also
+        // loads the user's plugins, AGENTS.md and memories. Unset + a CLI that fails its startup checks → exec (see request).
+        let configuredTransport = Config.value("CODEX_TRANSPORT")?.trimmingCharacters(in: .whitespaces).lowercased()
+        let explicit = configuredTransport?.isEmpty == false
+        transportExplicit = explicit
+        let transport = explicit ? configuredTransport! : "app-server"
         if provider == .codexCLI, !["exec", "app-server"].contains(transport) {
             throw AgySession.BrainError.failed("CODEX_TRANSPORT must be exec or app-server")
         }
@@ -247,6 +263,7 @@ final class APIChat: @unchecked Sendable {
         codexServer = provider == .codexCLI && transport == "app-server"
             ? CodexAppServer(executable: provider.cliPath!, system: system, model: provider.model(model),
                              effort: ModelRoute.codexEffort(requestedEffort)) : nil
+        if let codexServer { codexPrimed = Task { try await codexServer.validateConfiguration() } }
         let route = self.route
         DispatchQueue.main.async { Agent.writeLog(route.summary) }
     }
@@ -262,7 +279,7 @@ final class APIChat: @unchecked Sendable {
         }
         let images: String
         let tools: String
-        switch (provider, transport) {
+        switch (provider, lock.withLock { transport }) {
         case (.codexCLI, "app-server"):
             images = "per-turn (the thread keeps earlier turns; each screenshot is sent once)"
             tools = "none (environments empty, features/MCP/web search verified disabled)"
@@ -338,7 +355,19 @@ final class APIChat: @unchecked Sendable {
 
     private func request(_ history: [Turn], deadline: TimeInterval, plain: Bool, partial: (@Sendable (String) -> Void)?) async throws -> String {
         if provider == .codexCLI {
-            if let codexServer, let latest = history.last {
+            if let codexServer, let latest = history.last, lock.withLock({ transport }) == "app-server" {
+                if let primed = lock.withLock({ codexPrimed }) {
+                    // Startup checks only (protocol, tool isolation): nothing has been sent to the model yet, so when
+                    // the transport wasn't chosen explicitly, falling back to exec here can't repeat a turn.
+                    do {
+                        try await primed.value
+                    } catch where !transportExplicit && !(error is CancellationError) {
+                        let reason = error.localizedDescription
+                        lock.withLock { transport = "exec" }
+                        DispatchQueue.main.async { Agent.writeLog("codex app-server unavailable (\(reason)); using exec for this session") }
+                        return try await runCLI(history)
+                    }
+                }
                 // Only new input goes to the persistent thread. Never auto-fallback/replay a failed turn.
                 let reply = try await codexServer.send(latest.text, image: latest.image)
                 UsageStore.record(provider: provider, model: model)
