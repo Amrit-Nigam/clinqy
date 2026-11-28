@@ -416,6 +416,8 @@ agy mcp add clinqy -- /Applications/Clinqy.app/Contents/MacOS/Clinqy mcp
 
 The server hands tasks to the running app with `clinqy://` links, the same way the `clinqy` command does, and starts the app if it isn't running. It handles one task at a time. If the client cancels a call, the task is stopped in the app.
 
+For direct control, start with `clinqy_observe` and pass its session and single-use observation tokens to `clinqy_act` or `clinqy_verify`. For a browser field, send an action such as `{"do":"type","id":"w7","label":"Project name","text":"Release draft"}` using the current ID and intended label. Clinqy checks the label against the observation before typing. Use an empty label for an unnamed browser field. Clients that send only the ID still work. Re-observe after each action and finish with `clinqy_release`.
+
 ## Choosing the model
 
 By default Clinqy runs on the Claude Code CLI with your Claude login. To switch to Antigravity CLI (`agy`) with your Google login, pass `--agy` on the command line or set `PROVIDER=agy-cli` (or `USE_AGY=1`) in `~/.config/clinqy/env`. [`env.example`](env.example) has every option ready to uncomment:

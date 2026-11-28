@@ -320,22 +320,27 @@ enum SkyLight {
     enum Button: Equatable, Sendable { case left, right }
 
     /// Clicks `point` (global, top-left) in `window` of `pid` without moving the cursor, raising the app or
-    /// touching the frontmost app. Left or right button, single or double. Returns nil on success, else why not.
+    /// touching the frontmost app. Left or right button, single or double. Legacy callers receive any delivery problem.
     static func click(at point: CGPoint, pid: pid_t, window: CGWindowID, frame: CGRect, button: Button = .left, count: Int = 1) -> String? {
-        guard let s = symbols else { return "background clicks unavailable: SkyLight symbols missing on this macOS" }
-        guard frame.contains(point) else { return "background click point is outside the target window" }
+        clickDelivery(at: point, pid: pid, window: window, frame: frame, button: button, count: count).reason
+    }
+
+    static func clickDelivery(at point: CGPoint, pid: pid_t, window: CGWindowID, frame: CGRect,
+                              button: Button = .left, count: Int = 1) -> NativePointerDelivery {
+        guard let s = symbols else { return .refused("background clicks unavailable: SkyLight symbols missing on this macOS") }
+        guard frame.contains(point) else { return .refused("background click point is outside the target window") }
         let timing = self.timing
-        guard let recipe = timing.clickRecipe(count: count) else { return "background clicks support one or two clicks" }
+        guard let recipe = timing.clickRecipe(count: count) else { return .refused("background clicks support one or two clicks") }
         guard let app = NSRunningApplication(processIdentifier: pid), !app.isHidden,
               let observed = NativeWindowObservation.capture(app, windowID: window),
               ObservationGeometry(frame: frame, imageSize: CGSize(width: 1, height: 1)).matches(observed.frame) else {
-            return "background click window identity or geometry changed; observe again"
+            return .refused("background click window identity or geometry changed; observe again")
         }
-        guard !Task.isCancelled else { return "background click cancelled before delivery" }
-        guard retryPendingCleanup() else { return "previous input state could not be released; background input remains blocked" }
+        guard !Task.isCancelled else { return .refused("background click cancelled before delivery") }
+        guard retryPendingCleanup() else { return .refused("previous input state could not be released; background input remains blocked") }
         let operation = UUID()
         sessionLock.lock()
-        guard activeKeyboard == nil else { sessionLock.unlock(); return "another native input operation owns the target" }
+        guard activeKeyboard == nil else { sessionLock.unlock(); return .refused("another native input operation owns the target") }
         activeKeyboard = operation
         sessionLock.unlock()
         defer {
@@ -343,7 +348,7 @@ enum SkyLight {
             if pendingCleanup == nil, activeKeyboard == operation { activeKeyboard = nil }
             sessionLock.unlock()
         }
-        guard let source = CGEventSource(stateID: .hidSystemState) else { return "couldn't create an event source" }
+        guard let source = CGEventSource(stateID: .hidSystemState) else { return .refused("couldn't create an event source") }
         let local = CGPoint(x: point.x - frame.minX, y: point.y - frame.minY)
         let group = Int64(DispatchTime.now().uptimeNanoseconds % 1_000_000_000)
         let offWindow = CGPoint(x: -1, y: -1)
@@ -358,7 +363,7 @@ enum SkyLight {
             case .up: type = right ? .rightMouseUp : .leftMouseUp
             }
             guard let e = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: step.onTarget ? point : offWindow,
-                                  mouseButton: right ? .right : .left) else { return "background click event construction failed; inspect before retrying" }
+                                  mouseButton: right ? .right : .left) else { return .refused("background click event construction failed; inspect before retrying") }
             let raw = Unmanaged.passUnretained(e).toOpaque()
             for (field, value) in [(Field.gesturePhase, step.phase), (Field.clickState, step.clickState), (Field.buttonNumber, right ? 1 : 0),
                                    (Field.subtype, 3), (Field.targetPID, Int64(pid)), (Field.windowNumber, Int64(window)),
@@ -370,24 +375,23 @@ enum SkyLight {
             s.setWindowLocation(raw, at.x, at.y)
             prepared.append((e, step.delayMicros))
         }
-        guard observed.staleness() == nil, !Task.isCancelled else { return "the background click target changed before delivery" }
+        guard observed.staleness() == nil, !Task.isCancelled else { return .refused("the background click target changed before delivery") }
 
         var targetPSN: [UInt8]?
         if NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
-            guard let out = psn(for: pid, s) else { return "couldn't resolve the app's process" }
+            guard let out = psn(for: pid, s) else { return .refused("couldn't resolve the app's process") }
             guard activate(s, psn: out, window: window, focused: true) else {
                 if !activate(s, psn: out, window: window, focused: false) {
                     sessionLock.lock(); pendingCleanup = PendingCleanup(id: operation, window: observed, psn: out); sessionLock.unlock()
                 }
-                return "couldn't confirm synthetic focus; no pointer input was sent"
+                return .refused("couldn't confirm synthetic focus; no pointer input was sent")
             }
             targetPSN = out
         }
         // The whole sequence was constructed before the first down event; allocation failure can't leave a button held.
         for (event, delay) in prepared {
-            // Both channels: SkyLight reaches Chromium/Catalyst, the public one keeps AppKit happy.
+            // Post each event once; AppKit can receive a second down/up if the public channel also sends it.
             s.postToPid(pid, Unmanaged.passUnretained(event).toOpaque())
-            event.postToPid(pid)
             if delay > 0 { usleep(delay) }
         }
         if let targetPSN {
@@ -399,10 +403,10 @@ enum SkyLight {
                 sessionLock.lock()
                 pendingCleanup = PendingCleanup(id: operation, window: observed, psn: targetPSN)
                 sessionLock.unlock()
-                return "click delivery is uncertain because temporary focus cleanup failed; inspect before continuing"
+                return .uncertain("click delivery is uncertain because temporary focus cleanup failed; inspect before continuing")
             }
         }
-        return nil
+        return .sent
     }
 
     /// A wheel burst posted to `pid` and tagged with `window`; the real pointer stays with the user.

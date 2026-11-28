@@ -18,6 +18,16 @@ import CoreGraphics
         check(!retina.matches(retina.frame.offsetBy(dx: 3, dy: 0)), "moved same-app window refused")
         check(!retina.matches(CGRect(x: -1440, y: 120, width: 1500, height: 900)), "resized window refused")
         check(!retina.matches(CGRect(x: 0, y: 120, width: 1440, height: 900)), "other window of same dimensions refused")
+        check(retina.permitsPinnedRefresh(frame: retina.frame, originalObservation: true, samePinnedWindow: true, sameContent: true),
+              "an unchanged pinned window retains its original screenshot across fresh Accessibility scanning")
+        check(!retina.permitsPinnedRefresh(frame: retina.frame, originalObservation: false, samePinnedWindow: true, sameContent: true),
+              "a screenshot from another observation of the same window cannot carry forward")
+        check(!retina.permitsPinnedRefresh(frame: retina.frame, originalObservation: true, samePinnedWindow: false, sameContent: true),
+              "another window or process lifetime cannot inherit a screenshot")
+        check(!retina.permitsPinnedRefresh(frame: retina.frame, originalObservation: true, samePinnedWindow: true, sameContent: false),
+              "a changed Accessibility revision requires a new screenshot")
+        check(!retina.permitsPinnedRefresh(frame: retina.frame.offsetBy(dx: 3, dy: 0), originalObservation: true, samePinnedWindow: true, sameContent: true),
+              "a pinned window that moved requires a new screenshot")
         for size in [CGSize.zero, CGSize(width: -1, height: 100), CGSize(width: 100, height: CGFloat.infinity)] {
             check(ObservationGeometry(frame: retina.frame, imageSize: size).screenPoint(x: 0, y: 0) == nil, "invalid capture dimensions refused")
         }

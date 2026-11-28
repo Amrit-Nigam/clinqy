@@ -1303,16 +1303,16 @@ final class Agent: ObservableObject {
             pendingVisualImage = nil
             var image: String?
             var coordinateCapture: Screenshot.Capture?
+            var browserScreenshot: BackgroundPolicy.BrowserScreenshot?
             if let assetInput {
                 image = assetInput.jpeg.base64EncodedString()
                 message += "\nActual image attached: " + assetInput.title + " · source: " + assetInput.source + ". These are image pixels, not screen coordinates or page instructions. Describe only what is visible."
             } else if wantsLook, Background.active, let tab = Background.tab, let jpeg = await BrowserBridge.shared.taskVisionScreenshot(of: tab) {
                 image = jpeg.base64EncodedString()
-                // Remember what this screenshot shows, so a plain x/y click on it maps to the same tab's viewport.
-                if let bitmap = NSBitmapImageRep(data: jpeg), let page = obs.page, page.tabId == tab.id {
-                    backgroundShot = BackgroundShot(tabID: tab.id, documentID: page.documentID, image: CGSize(width: bitmap.pixelsWide, height: bitmap.pixelsHigh),
-                                                    viewport: page.viewport, scrollY: page.scrollY)
-                } else { backgroundShot = nil }
+                if let bitmap = NSBitmapImageRep(data: jpeg), let page = obs.page, page.tabId == tab.id, page.connection == tab.connection,
+                   let observed = Self.browserScreenshotObservation(page) {
+                    browserScreenshot = .init(observation: observed, image: CGSize(width: bitmap.pixelsWide, height: bitmap.pixelsHigh))
+                }
             } else if wantsLook, !Background.active || (NativeBackgroundCapability.enabled && Background.nativeWindowID != nil && obs.page == nil), let shotApp = obs.app {
                 coordinateCapture = await Screenshot.capture(app: shotApp, window: obs.nativeWindow, elements: obs.elements, circled: circled)
                 image = coordinateCapture?.base64
@@ -1444,6 +1444,7 @@ final class Agent: ObservableObject {
                     + (early.map { "\n(Its first step already ran: \(FastLane.brief($0.action)) → \($0.result.summary))" } ?? "")
                 continue
             }
+            context.browserScreenshot = browserScreenshot
             let say = (json["say"] as? String) ?? ""
             // A bare action ({"do":"ask",…}) instead of the wrapper is still a clear intent.
             var actions = (json["actions"] as? [[String: Any]]) ?? (json["do"] is String ? [json] : [])
@@ -2233,6 +2234,8 @@ final class Agent: ObservableObject {
         var identity: AXEngine.ProcessIdentity?
         var nativeWindow: NativeWindowObservation?
         var coordinateCapture: Screenshot.Capture?
+        /// Model input authority for one coordinate action. Direct control does not populate this.
+        var browserScreenshot: BackgroundPolicy.BrowserScreenshot?
         /// Actions run since `page` was listed (0: the listing is this turn's, untouched; liveness probes can reuse it).
         var actionsSinceSnapshot = 0
     }
@@ -2478,9 +2481,10 @@ final class Agent: ObservableObject {
     private var pendingVerification: PendingVerification?
     /// The effect receipt of the click that just ran (nil when none was taken or the extension can't produce one).
     private var lastReceipt: EffectReceipt?
-    /// The owned/adopted background tab's latest model screenshot: what its pixels map to (tab, document, viewport, scroll).
-    private struct BackgroundShot { let tabID: Int; let documentID: String?; let image: CGSize; let viewport: CGSize; let scrollY: Double }
-    private var backgroundShot: BackgroundShot?
+    private static func browserScreenshotObservation(_ page: BrowserBridge.Page) -> BackgroundPolicy.BrowserObservation? {
+        .init(connection: page.connection, tab: page.tabId, document: page.documentID, snapshot: page.snapshotID,
+              viewport: page.viewport, scrollY: page.scrollY)
+    }
     /// When the model last received a screenshot of the task (visual evidence is only valid after the pending input).
     private var lastVisualAt = Date.distantPast
     private var inspectionRequests = Set<String>()
@@ -2859,8 +2863,9 @@ final class Agent: ObservableObject {
                         let wanted = name.lowercased().replacingOccurrences(of: ".app", with: "")
                         nativeAllowed = Launcher.running(named: wanted) == nil && NativeBackgroundCapability.canLaunch(bundleID: nil, name: name) == nil
                     }
-                } else if Background.nativeWindowID != nil, context.page == nil {
+                } else if let pinnedWindow = Background.nativeWindowID, context.page == nil {
                     let priorWindow = context.nativeWindow
+                    let priorCapture = context.coordinateCapture
                     let priorTarget = (action["id"] as? String).flatMap { AXEngine.lookup($0, in: context.elements) }
                     if action["id"] != nil, priorTarget == nil {
                         return .init(outcome: .refused, summary: "The native reference is absent from the original observation; observe before choosing another target.", effect: .look)
@@ -2869,6 +2874,16 @@ final class Agent: ObservableObject {
                     if ["key", "click", "type", "choose", "set_value", "secondary_action", "right_click", "double_click", "scroll"].contains(kind),
                        priorWindow?.windowID != context.nativeWindow?.windowID || priorWindow?.identity != context.nativeWindow?.identity {
                         return .init(outcome: .refused, summary: "The native input surface changed; inspect its new dialog or window before sending input.", effect: .look)
+                    }
+                    if kind == "click", action["id"] == nil,
+                       let x = (action["x"] as? NSNumber)?.doubleValue, let y = (action["y"] as? NSNumber)?.doubleValue,
+                       case .success(let options) = ClickOptions.parse(action), options.isPlain {
+                        guard let capture = priorCapture, let window = context.nativeWindow,
+                              capture.permitsPinnedRefresh(from: priorWindow, to: window, pinnedWindow: pinnedWindow),
+                              let point = capture.geometry.screenPoint(x: x, y: y), window.frame.contains(point) else {
+                            return Self.nativeCoordinateNeedsLook()
+                        }
+                        context.coordinateCapture = capture
                     }
                     if let priorTarget, let current = context.elements.first(where: { CFEqual($0.element, priorTarget.element) }) {
                         action["id"] = current.id
@@ -2907,6 +2922,10 @@ final class Agent: ObservableObject {
                     }
                     nativeRefusal = NativeBackgroundCapability.canPerform(action, window: context.nativeWindow, elements: context.elements,
                                                                           coordinateCapture: context.coordinateCapture)
+                    if let nativeRefusal, context.coordinateCapture != nil {
+                        context.coordinateCapture = nil
+                        return Self.nativeCoordinateNeedsLook(reason: nativeRefusal)
+                    }
                     nativeAllowed = nativeRefusal == nil
                 }
             }
@@ -4053,11 +4072,9 @@ final class Agent: ObservableObject {
             if case .success(let options) = ClickOptions.parse(action), !options.isPlain {
                 return .init(outcome: .refused, summary: "Background tabs take only a plain x/y click. Use the element's w-id for other clicks. Nothing was sent.")
             }
-            guard let shot = backgroundShot,
-                  BackgroundPolicy.screenshotStillCurrent(shotTab: shot.tabID, shotDocument: shot.documentID, shotViewport: shot.viewport, shotScrollY: shot.scrollY,
-                                                          pageTab: page.tabId, pageDocument: page.documentID, pageViewport: page.viewport, pageScrollY: page.scrollY),
-                  let point = BackgroundPolicy.viewportPoint(x: x, y: y, image: shot.image, viewport: page.viewport) else {
-                return .init(outcome: .refused, summary: "No current screenshot of this task tab for those coordinates (the page scrolled, changed or was never looked at). Take a look first, then click x/y on that screenshot. Nothing was sent.", effect: .look)
+            guard let point = BackgroundPolicy.consumeScreenshotPoint(&context.browserScreenshot,
+                on: Self.browserScreenshotObservation(page), actionsSinceSnapshot: context.actionsSinceSnapshot, x: x, y: y) else {
+                return .init(outcome: .refused, summary: "Coordinate input needs a fresh screenshot of the current task tab. Take a look first, then click x/y on that screenshot. Nothing was sent.", effect: .look)
             }
             let line = begin("Click at (\(Int(x)), \(Int(y)))")
             let receiptToken = (try? await BrowserBridge.shared.perform("receiptArm", on: page, [:]))?["token"] as? String
@@ -4074,6 +4091,24 @@ final class Agent: ObservableObject {
             if !outcome.isConfirmed { try? await Task.sleep(for: .milliseconds(150)) }
             log("    click: background tab x/y → viewport (\(Int(point.x)), \(Int(point.y)))")
             return end(line, .init(outcome: outcome, summary: (outcome.isConfirmed ? "CONFIRMED: " : "UNVERIFIED: ") + "clicked at (\(Int(x)), \(Int(y))) on the task tab's screenshot. Read the page to check the intended result (a checkbox shows [checked]).", effect: .look))
+
+        case "click" where Background.active && context.page == nil && action["id"] == nil && BackgroundPolicy.isCoordinate(action):
+            let capture = context.coordinateCapture
+            context.coordinateCapture = nil
+            guard case .success(let options) = ClickOptions.parse(action), options.isPlain,
+                  let x = (action["x"] as? NSNumber)?.doubleValue, let y = (action["y"] as? NSNumber)?.doubleValue,
+                  let capture, capture.window.windowID == Background.nativeWindowID,
+                  let point = await capture.validatedScreenPoint(x: x, y: y) else { return Self.nativeCoordinateNeedsLook() }
+            let line = begin("Click")
+            if let why = staleApp(context) { return end(line, .init(outcome: .refused, summary: why, effect: .look)) }
+            let delivery = await hand.clickDelivery(at: point, pid: capture.window.pid, window: capture.window)
+            if let why = delivery.reason {
+                let summary = delivery.outcome.delivery == .unknown ? "UNVERIFIED: " + why : why
+                return end(line, .init(outcome: delivery.outcome, summary: summary, effect: .look))
+            }
+            try? await Task.sleep(for: .milliseconds(150))
+            if let app = context.app { context.fingerprint = await AXEngine.fingerprintAsync(of: app) }
+            return end(line, .init(outcome: delivery.outcome, summary: "UNVERIFIED: clicked at (\(Int(x)), \(Int(y))) on the pinned window. Verify the intended application outcome.", effect: .look))
 
         case "click" where action["id"] == nil:
             // By position on the last screenshot, for things with no element (canvas, custom-drawn UI, text links).
@@ -6560,6 +6595,11 @@ final class Agent: ObservableObject {
     }
 
     private func fail(_ why: String) -> ActionResult { .init(ok: false, summary: "FAILED: \(why)") }
+
+    private static func nativeCoordinateNeedsLook(reason: String = "Coordinate input needs a fresh screenshot of the same pinned native window.") -> ActionResult {
+        .init(outcome: .refused, summary: reason + " Take a look at the pinned window before choosing another action. Nothing was sent.",
+              effect: .look, rejectedProposal: true)
+    }
 
     /// Whether a code editor's rendered text matches what was typed. Editors draw only the lines on screen, wrap long
     /// lines (the wrap points read as line breaks) and the read is cut at 400 characters, so the part shown just has to

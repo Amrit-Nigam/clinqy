@@ -371,6 +371,28 @@ enum InputDelivery {
     static func returnPress(delivered: Bool) -> ActionOutcome { delivered ? .unverified : .uncertain }
 }
 
+/// A native pointer recipe may finish posting and still fail to restore temporary focus.
+enum NativePointerDelivery {
+    case sent
+    case refused(String)
+    case uncertain(String)
+
+    var outcome: ActionOutcome {
+        switch self {
+        case .sent: return .unverified
+        case .refused: return .refused
+        case .uncertain: return .uncertain
+        }
+    }
+
+    var reason: String? {
+        switch self {
+        case .sent: return nil
+        case .refused(let reason), .uncertain(let reason): return reason
+        }
+    }
+}
+
 /// Fail closed when visual evidence cannot be attributed to a live action target.
 enum VisualEvidencePolicy {
     static func accepts(run: String, observedRun: String?, sameTarget: Bool,

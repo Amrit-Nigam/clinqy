@@ -114,6 +114,30 @@ import CryptoKit
         check(ControlProtocol.validate(["do": "verify", "value": "A"]) != nil, "field check needs identity")
         check(ControlProtocol.validate(["do": "verify", "text": "Saved", "contains": "A"]) != nil, "contains requires file")
         check(ControlProtocol.validate(["do": "type", "text": "A", "submit": "true"]) != nil, "string not boolean")
+        let directBrowserType: [String: Any] = ["do": "type", "id": "w1", "text": "A"]
+        let directLabeledType = directBrowserType.merging(["label": "Project name"]) { _, label in label }
+        check(ControlProtocol.validateRequest(["op": "act", "session": lease.session, "observation": UUID().uuidString,
+                                              "action": directLabeledType]) == nil, "direct browser typing accepts a field label")
+        check(ActionContract.browserTypeProblem(directLabeledType, observedLabel: "Draft editor", requireLabel: false) != nil,
+              "the optional direct label refuses a wrong field even without a model requirement")
+        check(ActionContract.browserTypeProblem(directLabeledType, observedLabel: "Project name", requireLabel: false) == nil,
+              "the optional direct label accepts the matching observed field")
+        check(ControlProtocol.validate(directBrowserType) == nil, "existing browser callers can still type using only the observed id")
+        check(ControlProtocol.validate(["do": "type", "id": "e1", "text": "A"]) == nil, "existing native callers can still type using only the observed id")
+        check(ControlProtocol.validate(["do": "type", "id": "w1", "text": "A", "label": ""]) == nil, "an unnamed browser field accepts an empty label")
+        for label: Any in [true, 3, NSNull(), String(repeating: "é", count: 201)] {
+            let malformed = directBrowserType.merging(["label": label]) { _, label in label }
+            check(ControlProtocol.validate(malformed) != nil, "direct browser label must be a string of at most 400 UTF-8 bytes")
+        }
+        check(ControlProtocol.validate(["do": "type", "id": "e1", "text": "A", "label": "Project name"]) != nil,
+              "direct native typing cannot use a browser label")
+        check(ControlProtocol.validate(["do": "type", "text": "A", "label": "Project name"]) != nil,
+              "a browser label never authorizes direct typing by focus alone")
+        check(ControlProtocol.validate(["do": "click", "id": "w1", "label": "Project name"]) != nil,
+              "a direct non-type action cannot carry a browser typing label")
+        check(ControlProtocol.validateRequest(["op": "verify", "session": lease.session, "observation": UUID().uuidString,
+                                              "action": ["id": "w1", "value": "A", "label": "Project name"]]) != nil,
+              "direct verification cannot use a browser typing label")
         check(ControlProtocol.validate(["do": "click", "id": "w1", "script": "x"]) != nil, "unknown keys refused")
         check(ControlProtocol.validateRequest(["op": "observe", "task": "Read the page"]) == nil, "initial control goal accepted")
         check(ControlProtocol.validateRequest(["op": "observe", "task": "Read", "image": "false"]) != nil, "image flag must be boolean")
@@ -411,6 +435,16 @@ import CryptoKit
         check(InputDelivery.pageScroll(error: nil).isConfirmed, "a completed page scroll is confirmed")
         check(InputDelivery.returnPress(delivered: false) == .uncertain && InputDelivery.returnPress(delivered: false).needsVerification, "an undelivered Return is uncertain and blocks replay")
         check(InputDelivery.returnPress(delivered: true) == .unverified, "a delivered Return still needs an application outcome")
+        let nativeClickRefusal = NativePointerDelivery.refused("window changed")
+        check(nativeClickRefusal.outcome == .refused && nativeClickRefusal.reason == "window changed",
+              "a native pointer refusal reports no input was attempted")
+        let nativeClickCleanup = NativePointerDelivery.uncertain("cleanup failed")
+        check(nativeClickCleanup.outcome == .uncertain && nativeClickCleanup.reason == "cleanup failed",
+              "a failure after native pointer dispatch preserves uncertainty and the reason")
+        check(nativeClickCleanup.outcome.holdsFurtherInput(consequential: false, hasExpectation: false),
+              "failed focus cleanup holds further input even for an ordinary click")
+        check(NativePointerDelivery.sent.outcome == .unverified && NativePointerDelivery.sent.reason == nil,
+              "posting native pointer input does not confirm its application effect")
         // --- Desktop options are validated, never ignored ---
         check(ActionContract.validate(["do": "click", "x": 1, "y": 2, "button": "right", "count": 2, "modifiers": ["cmd"], "duration_ms": 200]) == nil, "click options accepted")
         check(ActionContract.validate(["do": "click", "id": "e1", "button": "side"]) != nil, "unknown button refused")
