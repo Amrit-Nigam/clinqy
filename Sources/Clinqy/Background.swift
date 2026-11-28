@@ -16,6 +16,7 @@ enum Background {
         var usesExtension = true
         var browserOverride: String?
         var nativeWindowID: CGWindowID?
+        var cleanupGate: Task<Data?, Never>?
     }
     private static let primaryState = State()
     private static var state: State { TaskExecution.current?.service(State.self, make: State.init) ?? primaryState }
@@ -112,23 +113,17 @@ enum Background {
 
     /// A final capture of the run's own tab that the tab's release waits for (bounded), so the completion message
     /// isn't captured from a tab already closed or frozen.
-    private static var cleanupGate: Task<Data?, Never>?
-    static func holdCleanup(until capture: Task<Data?, Never>) { cleanupGate = capture }
+    static func holdCleanup(until capture: Task<Data?, Never>) { state.cleanupGate = capture }
     /// Waits for the gate, at most `seconds`.
     static func wait(for gate: Task<Data?, Never>?, seconds: Double = 8) async {
         guard let gate else { return }
-        await withTaskGroup(of: Void.self) { group in
-            group.addTask { _ = await gate.value }
-            group.addTask { try? await Task.sleep(for: .seconds(seconds)) }
-            await group.next()
-            group.cancelAll()
-        }
+        _ = await CompletionPhoto.capture(timeout: seconds) { await gate.value }
     }
 
     static func end() {
         if active, app != nil || tab != nil { last = (tab, app) }
-        let gate = cleanupGate
-        cleanupGate = nil
+        let gate = state.cleanupGate
+        state.cleanupGate = nil
         if active {
             lastRun = Date()
             if usesExtension {

@@ -10,6 +10,30 @@ enum Secrets { static func mask(_ text: String) -> String { text.replacingOccurr
         var checks = 0
         func check(_ value: Bool, _ label: String) { precondition(value, label); checks += 1 }
         let store = TaskStore(file: file)
+        let modeDB = root.appendingPathComponent("mode.sqlite")
+        let modes = TaskStore(file: modeDB)
+        let protected = modes.enqueue("Open Notes", source: .mac, foregroundForbidden: true)!
+        let reopened = TaskStore(file: modeDB)
+        check(reopened.record(protected)?.foregroundForbidden == true, "background-only constraint survives reopening")
+        let rejected = reopened.enqueue("Inspect fixture", source: .mac, background: false, foregroundForbidden: true)!
+        check(reopened.record(rejected)?.background == true, "explicit prohibition wins over foreground preference")
+        check(!reopened.update(protected, background: false), "stored constraint blocks foreground transition")
+        let photoDB = root.appendingPathComponent("photo.sqlite")
+        let media = TaskStore(file: photoDB)
+        let photo = media.enqueue("Send one photo", source: .telegram)!
+        check(media.start(photo), "starts Telegram photo task")
+        check(media.beginAction(photo, kind: "image"), "reserves external delivery before sending")
+        check(media.endAction(photo, kind: "image", outcome: .uncertain, completedSteps: 0), "lost acknowledgment leaves durable evidence")
+        let pendingPhoto = media.record(photo)?.pendingActionID
+        check(media.endAction(photo, kind: "read", outcome: .uncertain, completedSteps: 0, actionID: UUID()),
+              "records an unsuccessful inspection")
+        check(media.record(photo)?.pendingActionID == pendingPhoto && media.record(photo)?.unverifiedAction == "image",
+              "an unjournaled inspection cannot overwrite a pending external send")
+        check(media.finish(photo, ok: false, answer: "Photo outcome unknown"), "unconfirmed run can publish a result")
+        let recoveredPhoto = TaskStore(file: photoDB)
+        check(recoveredPhoto.requestResume(photo), "explicitly resumed photo task retains identity")
+        check(recoveredPhoto.start(photo) && !recoveredPhoto.beginAction(photo, kind: "image"),
+              "resuming after a lost photo acknowledgment cannot dispatch a second photo")
         let id = store.enqueue("Submit a sample form", source: .telegram, conversationID: 42)!
         check(store.start(id), "starts persisted task")
         check(store.beginAction(id, kind: "click"), "writes checkpoint before action")

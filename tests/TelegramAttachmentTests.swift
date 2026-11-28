@@ -193,6 +193,16 @@ final class TelegramAPI: URLProtocol {
         for text in ["Apply to this Luma use normal mode clinqy", "normal mode: open Cursor", "use normal mode open Calculator", "foreground: open Arc", "use foreground: open the browser", "use the browser in foreground mode", "open the browser in the foreground", "apply to this, not in the background"] {
             var value = text; check(ExecutionMode.choice(&value) == false, "explicit Normal routing: \(text)")
         }
+        do {
+            var text = "Open Notes and never switch to foreground mode"
+            let mode = ExecutionMode.parse(&text)
+            check(mode.background == true && mode.foregroundForbidden && text == "Open Notes",
+                  "background preference and foreground prohibition are distinct")
+            text = "In the background: open Notes"
+            check(!ExecutionMode.parse(&text).foregroundForbidden, "background preference permits a later explicit switch")
+            text = "Type \"never use foreground\" into Notes"
+            check(!ExecutionMode.parse(&text).foregroundForbidden, "quoted text never creates a mode restriction")
+        }
         for text in ["in the background: open https://example.com", "read the file in background mode"] { var value = text; check(ExecutionMode.choice(&value) == true, "explicit Background routing") }
         for text in ["change the background color", "blur the people in the background", "type \"use normal mode\"", "calculate the normal mode of a distribution"] { var value = text; check(ExecutionMode.choice(&value) == nil, "task content is not execution mode: \(text)") }
         check(!Telegram.isBrowserJob("msg mom hi on whatsapp"), "Telegram msg on whatsapp takes the native path")
@@ -486,10 +496,10 @@ final class TelegramAPI: URLProtocol {
         let failedAsset = ImageAsset(jpeg: Data("photo".utf8), source: "https://example.com/failure.jpg", title: "Failure fixture")
         let failedStart = TelegramAPI.bodies("sendPhoto").count
         TelegramAPI.lock.withLock { TelegramAPI.failPhotos = true }
-        let failedDelivery = await failedMedia.deliverImage(failedAsset, caption: "Fixture", from: failedWorker)
+        let failedDelivery = await failedMedia.deliverImageOutcome(failedAsset, caption: "Fixture", from: failedWorker)
         TelegramAPI.lock.withLock { TelegramAPI.failPhotos = false }
         let uncertainRetry = await failedMedia.deliverImage(failedAsset, caption: "Fixture", from: failedWorker)
-        check(!failedDelivery && !uncertainRetry && TelegramAPI.bodies("sendPhoto").count == failedStart + 1, "unacknowledged photo delivery fails closed without blind retry")
+        check(failedDelivery == .uncertain && !uncertainRetry && TelegramAPI.bodies("sendPhoto").count == failedStart + 1, "unacknowledged photo delivery fails closed without blind retry")
         failedWorker.complete("I described the image but did not send it")
         try await settle()
         check(failedStore.record(failedWorker.taskRecordID)?.state == .failed, "description without photo delivery cannot become Succeeded")

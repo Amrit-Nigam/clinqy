@@ -58,8 +58,13 @@ final class BrowserJobs: ObservableObject {
         let id: UUID
         if let taskID { id = taskID }
         else if test { id = UUID() }
-        else if let saved = TaskStore.shared.enqueue(request, files: files, source: .mac, background: true) { id = saved }
-        else { return nil }
+        else {
+            var prompt = request
+            let mode = ExecutionMode.parse(&prompt)
+            guard let saved = TaskStore.shared.enqueue(request, files: files, source: .mac, background: true,
+                                                       foregroundForbidden: mode.foregroundForbidden) else { return nil }
+            id = saved
+        }
         if jobs.contains(where: { $0.id == id }) { return id }
         let job = Job(id: id, request: request, test: test, model: model, provider: provider, files: files,
                       browser: BrowserTaskRouting.browser(in: request) ?? browser, parent: parent, receipt: receipt,
@@ -182,7 +187,7 @@ final class BrowserJobs: ObservableObject {
         var childIDs: [UUID] = []
         for request in requests {
             let owner = TaskStore.shared.record(parent.id)
-            let id = parent.test ? UUID() : TaskStore.shared.enqueue(request, source: owner?.source ?? .mac, background: true, conversationID: owner?.conversationID, parentID: parent.id)
+            let id = parent.test ? UUID() : TaskStore.shared.enqueue(request, source: owner?.source ?? .mac, background: true, conversationID: owner?.conversationID, parentID: parent.id, foregroundForbidden: owner?.foregroundForbidden == true)
             guard let id else { continue }
             let child = Job(id: id, request: request, test: parent.test, model: parent.model, provider: parent.provider, files: parent.files,
                             browser: BrowserTaskRouting.browser(in: request) ?? parent.browser, parent: parent.id, receipt: nil,

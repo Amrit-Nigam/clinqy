@@ -15,6 +15,10 @@ struct ActionOutcome: Codable, Equatable {
     static let refused = ActionOutcome(delivery: .notAttempted, status: .refused)
     var isConfirmed: Bool { status == .confirmed }
     var needsVerification: Bool { status == .unverified }
+
+    func holdsFurtherInput(consequential: Bool, hasExpectation: Bool) -> Bool {
+        needsVerification && (consequential || hasExpectation || delivery != .delivered)
+    }
     /// Sent without error: confirmed, or delivered with its effect not (yet) observed. Unknown delivery, failures and
     /// refusals are not delivered.
     var delivered: Bool { isConfirmed || (status == .unverified && delivery == .delivered) }
@@ -29,6 +33,12 @@ struct ActionOutcome: Codable, Equatable {
         let oldTarget = Array(old.prefix(7)) as NSArray
         let newTarget = Array(new.prefix(7)) as NSArray
         return oldTarget.isEqual(newTarget) ? .unverified : .confirmed
+    }
+}
+
+enum RunLoopProgress {
+    static func stalled(screenUnchanged: Bool, failures: Int, scrollAdvanced: Bool) -> Bool {
+        failures > 0 || (screenUnchanged && !scrollAdvanced)
     }
 }
 
@@ -47,6 +57,10 @@ enum VerificationEvidence {
     /// Only title and visible DOM readback belong to this channel, never AX/OCR from another surface.
     static func browserText(_ read: [String: Any]) -> String {
         (read["title"] as? String ?? "") + "\n" + (read["text"] as? String ?? "")
+    }
+
+    static func browserReadShows(_ expected: String, document: String?, viewport: String?) -> Bool {
+        document.map { appears(expected, in: $0) } == true || viewport.map { appears(expected, in: $0) } == true
     }
 
     static func changedValue(before: String?, after: String?, expected: String, sameTarget: Bool, fieldInput: Bool) -> Bool {
@@ -301,10 +315,48 @@ enum NativeWindowHierarchy {
         return false
     }
 }
-enum TaskCompletionPolicy {
-    static func reportsFailure(_ summary: String) -> Bool {
-        summary.range(of: #"(?i)^\s*(?:i |we )?(couldn['’]?t|cannot|can['’]?t|was unable to|were unable to|unable to|failed to)\s+(send|attach|finish|complete|deliver|capture|open|submit|save|upload)\b"#, options: .regularExpression) != nil
+/// Failed effects stay open across narration and unrelated successful actions.
+struct RequiredActionFailures {
+    private struct Failure {
+        let kind: String
+        let evidenceKey: String?
     }
+    private var failures: [String: Failure] = [:]
+    var kinds: [String] { Set(failures.values.map(\.kind)).sorted() }
+    var isEmpty: Bool { failures.isEmpty }
+
+    mutating func record(key: String, kind: String, outcome: ActionOutcome, evidenceKey: String? = nil,
+                         rejectedProposal: Bool = false) {
+        guard !rejectedProposal else { return }
+        if outcome.isConfirmed {
+            failures.removeValue(forKey: key)
+            if let evidenceKey { confirm(evidenceKey: evidenceKey) }
+        } else if outcome.status == .failed || outcome.status == .refused {
+            failures[key] = Failure(kind: kind, evidenceKey: evidenceKey ?? failures[key]?.evidenceKey)
+        }
+    }
+
+    mutating func confirm(evidenceKey: String) {
+        failures = failures.filter { $0.value.evidenceKey != evidenceKey }
+    }
+}
+
+enum TaskCompletionPolicy {
+    private static func reportsMissingTarget(_ summary: String) -> Bool {
+        summary.range(of: #"(?i)^\s*(?:i|we)\s+(?:don['’]?t|do not|couldn['’]?t|could not|can['’]?t|cannot|failed to)\s+(?:reliably\s+)?(?:see|find|locate|identify)\b"#,
+                      options: .regularExpression) != nil
+    }
+
+    static func reportsFailure(_ summary: String) -> Bool {
+        reportsMissingTarget(summary) || summary.range(
+            of: #"(?i)(?:^\s*(?:(?:i|we)\s+)?|[,;]\s*so\s+(?:i|we)\s+)(?:couldn['’]?t|could not|cannot|can['’]?t|was unable to|were unable to|unable to|failed to)\s+(?:send|attach|finish|complete|deliver|capture|open|submit|save|upload|fill|enter|type|select|set|click|read|confirm|verify)\b"#,
+            options: .regularExpression) != nil
+    }
+
+    static func shouldSearchBelow(_ summary: String, hasMoreBelow: Bool, alreadyPrompted: Bool) -> Bool {
+        hasMoreBelow && !alreadyPrompted && reportsMissingTarget(summary)
+    }
+
     static func requestsWriteUp(_ request: String) -> Bool {
         let text = request.components(separatedBy: "\n\nPrevious Telegram task").first ?? request
         if text.range(of: #"(?is)\b(no|not|don't|do not|without)\b.{0,40}\b(doc|document|write[ -]?up|report)\b"#, options: .regularExpression) != nil { return false }

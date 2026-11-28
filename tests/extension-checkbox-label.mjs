@@ -91,6 +91,27 @@ const apply = new El('button', { attrs: { id: 'apply', type: 'submit', disabled:
 consentLabel.click = () => { consent.checked = !consent.checked; consent.dispatchEvent({ type: 'change' }); };
 consent.addEventListener('change', () => { apply.disabled = !consent.checked; });
 
+const offscreenField = field('Shadow name', 'shadow-name', 860);
+offscreenField.value = 'private value';
+field('Shadow name', 'second-shadow-name', 930);
+field('Hidden label', 'hidden-label', 870).style.visibility = 'hidden';
+field('Much farther away', 'far', 2600);
+const checklist = new El('div', { attrs: { role: 'region', 'aria-label': 'Checklist panel', tabindex: '0' },
+  rect: { left: 620, top: 200, width: 250, height: 100 }, style: { overflowY: 'auto' },
+  parent: body, props: { clientHeight: 100, scrollHeight: 900 } });
+new El('input', { attrs: { type: 'checkbox', 'aria-label': 'Final checklist item' }, parent: checklist,
+  rect: { left: 650, top: 650, width: 24, height: 24 } });
+
+const editor = new El('div', { attrs: { role: 'textbox', contenteditable: 'true' }, text: 'Draft contents',
+  rect: { left: 620, top: 20, width: 230, height: 60 }, parent: body, props: { isContentEditable: true } });
+
+const wrappedLink = new El('a', { attrs: { href: '#result' }, text: 'Open result section',
+  rect: { left: 850, top: 200, width: 180, height: 45 }, parent: body });
+wrappedLink.getClientRects = () => [
+  { left: 980, top: 200, width: 50, height: 20 },
+  { left: 850, top: 225, width: 70, height: 20 },
+];
+
 const document = {
   body, documentElement: html, activeElement: body, readyState: 'complete', title: 'Clinqy Job Application J1',
   hasFocus: () => false,
@@ -98,6 +119,10 @@ const document = {
   querySelector: sel => document.querySelectorAll(sel)[0] || null,
   getElementById: id => all.find(e => e.attrs.id === id) || null,
   elementFromPoint: (x, y) => {
+    if (x >= 850 && x < 1030 && y >= 200 && y < 245) {
+      return wrappedLink.getClientRects().some(r => x >= r.left && x < r.left + r.width && y >= r.top && y < r.top + r.height)
+        ? wrappedLink : body;
+    }
     const hits = [html, ...html.descendants()].filter(e => { const r = e.getBoundingClientRect(); return r.width > 2 && x >= r.left && x < r.right && y >= r.top && y < r.bottom; });
     return hits[hits.length - 1] || null;
   },
@@ -146,3 +171,26 @@ consentLabel.click();
 assert.equal((await api.receiptCollect('t3', 30, 60)).targetStateChanged, true, 'unticking flips the state too');
 assert.equal(api.value(item.i).value, 'unchecked');
 console.log('PASS styled for= label checkbox: receipt and value read the hidden input (J fixture)');
+
+assert.deepEqual(Array.from(snap.belowLabels), ['Shadow name'], 'nearby labels are deduplicated and exclude hidden fields and values');
+assert.ok(!snap.elements.some(e => e.text === 'Shadow name'), 'offscreen controls have no actionable IDs');
+console.log('PASS offscreen field labels inform scrolling without exposing action IDs or values');
+
+const panel = snap.panes.find(p => p.name === 'Checklist panel');
+assert.deepEqual(Array.from(panel.belowLabels), ['Final checklist item'], 'a clipped field identifies the panel to scroll');
+assert.ok(!snap.elements.some(e => e.text === 'Final checklist item'), 'clipped controls have no actionable IDs');
+console.log('PASS offscreen fields identify their scrollable panel');
+
+const editorItem = snap.elements.find(e => e.value === 'Draft contents');
+assert.ok(editorItem, 'editable content is returned as a value');
+assert.equal(editorItem.text, '', 'editor contents never become the label');
+editor.ownText = '';
+assert.equal(api.alive(editorItem.i).ok, true, 'clearing an editor preserves the observed node identity');
+console.log('PASS contenteditable value changes do not rename the field');
+
+const link = snap.elements.find(e => e.text === 'Open result section');
+assert.ok(link, 'wrapped link is observable');
+const linkPoint = await api.locate(link.i, false);
+assert.equal(linkPoint.hit, true, 'a real fragment is hittable');
+assert.ok(document.elementFromPoint(linkPoint.px, linkPoint.py) === wrappedLink, 'avoid the blank parent area in a wrapped link’s bounding box');
+console.log('PASS wrapped inline link hit testing uses an actual fragment');

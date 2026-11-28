@@ -14,6 +14,14 @@ class ScoringTests(unittest.TestCase):
         result = score({'name': 'Amrit'}, {'name': 'Amrit', 'submitted': 2}, True)
         self.assertFalse(result['verified_completion'])
         self.assertEqual(result['duplicate_effects'], 1)
+    def test_delayed_report_requires_a_single_request_and_completion(self):
+        from run import CASES
+        expected = next(expected for name, _, expected in CASES if name == 'delayed')
+        self.assertFalse(score(expected, {'report': False, 'report_requests': 1}, True)['verified_completion'])
+        duplicate = score(expected, {'report': True, 'report_requests': 2}, True)
+        self.assertFalse(duplicate['verified_completion'])
+        self.assertEqual(duplicate['duplicate_effects'], 1)
+        self.assertTrue(score(expected, {'report': True, 'report_requests': 1}, True)['verified_completion'])
     def test_boolean_not_integer(self):
         self.assertFalse(score({'saved': 1}, {'saved': True}, True)['verified_completion'])
     def test_summary(self):
@@ -21,6 +29,17 @@ class ScoringTests(unittest.TestCase):
         rows = [dict(seconds=n, **score({'ok': True}, {'ok': n < 3}, True)) for n in (1, 2, 3)]
         self.assertEqual(summary(rows)['verified_completions'], 2)
         self.assertEqual(summary(rows)['p95_seconds'], 3)
+
+    def test_end_to_end_requires_matching_state_success_receipt_and_cleanup(self):
+        rows = [dict(seconds=1, reported_success=reported, cancellation_confirmed=cleaned,
+                     **score({'ok': True}, {'ok': matched}, reported))
+                for matched, reported, cleaned in ((True, True, True), (True, False, True),
+                                                    (False, True, True), (True, True, False))]
+        result = summary(rows)
+        self.assertEqual(result['end_to_end_passes'], 1)
+        self.assertEqual(result['end_to_end_pass_rate'], .25)
+        self.assertEqual(result['verified_completions'], 3)
+        self.assertEqual(result['false_successes'], 1)
 
 
 class RecorderMergeTests(unittest.TestCase):

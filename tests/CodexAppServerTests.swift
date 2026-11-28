@@ -16,6 +16,14 @@ import Foundation
             try String(contentsOf: root.appendingPathComponent(scenario + ".jsonl"), encoding: .utf8)
                 .split(separator: "\n").map { try JSONSerialization.jsonObject(with: Data($0.utf8)) as! [String: Any] }
         }
+        func waitFor(_ scenario: String, _ predicate: ([[String: Any]]) -> Bool) async throws {
+            let clock = ContinuousClock()
+            let deadline = clock.now.advanced(by: .seconds(8))
+            while !predicate((try? records(scenario)) ?? []) {
+                precondition(clock.now < deadline, "fixture did not reach " + scenario)
+                try await Task.sleep(for: .milliseconds(20))
+            }
+        }
         let server = session("success")
         check(try await server.send("First input", image: Data([1, 2, 3]).base64EncodedString()) == "Reply 1", "collects only matching final turn")
         check(try await server.send("Second input", image: nil) == "Reply 2", "reuses live conversation")
@@ -23,6 +31,12 @@ import Foundation
         let success = try records("success")
         check(success.filter { $0["argv"] != nil }.count == 2, "restarts preflight process only to disable inherited servers")
         check(success.filter { $0["method"] as? String == "thread/start" }.count == 1, "one persistent thread")
+        let launchArguments = success.compactMap { $0["argv"] as? [String] }
+        check(launchArguments.allSatisfy { args in
+            ["multi_agent", "multi_agent_v2", "multi_agent_v2_dynamic_tools", "runtime_agent_instances"].allSatisfy {
+                args.contains("features." + $0 + "=false")
+            }
+        }, "both subagent generations and runtime-created agents are disabled")
         let turns = success.filter { $0["method"] as? String == "turn/start" }
         check(turns.count == 2, "one request per input")
         let firstItems = (turns[0]["params"] as! [String: Any])["input"] as! [[String: Any]]
@@ -42,8 +56,8 @@ import Foundation
         check(try await early.send("Early first", image: nil) == "Early 1", "buffers events before RPC acknowledgement")
         check(try await early.send("Early second", image: nil) == "Early 2", "rejects old turn completion before acknowledgement")
         await early.close()
-        for mode in ["unsafe", "unsafe-ack", "new-server", "drop", "tool", "tool-item", "failed", "wait"] {
-            let failing = session(mode, timeout: 0.05)
+        for mode in ["unsafe", "unsafe-ack", "new-server", "drop", "tool", "tool-item", "subagent-item", "failed", "wait"] {
+            let failing = session(mode, timeout: 2)
             do { _ = try await failing.send("Do not replay", image: nil); preconditionFailure("accepted " + mode) }
             catch {
                 if mode == "wait" { check((error as? CodexAppServer.Failure)?.timedOut == true, "timeout is typed for observation recovery") }
@@ -53,13 +67,13 @@ import Foundation
             catch { check(true, "never restarts uncertain session: " + mode) }
             let history = try records(mode)
             check(history.filter { $0["method"] as? String == "turn/start" }.count <= 1, "no turn replay: " + mode)
-            if mode.hasPrefix("unsafe") || mode == "new-server" {
-                check(!history.contains { $0["method"] as? String == "turn/start" }, "unsafe configuration cannot infer")
-            }
+            let reachedTurn = history.contains { $0["method"] as? String == "turn/start" }
+            let rejectsBeforeTurn = mode.hasPrefix("unsafe") || mode == "new-server"
+            check(reachedTurn != rejectsBeforeTurn, "fixture failed in the intended phase: " + mode)
         }
-        let cancelled = session("wait", timeout: 10)
+        let cancelled = session("wait-cancel", timeout: 15)
         let task = Task { try await cancelled.send("Wait", image: nil) }
-        try await Task.sleep(for: .milliseconds(100))
+        try await waitFor("wait-cancel") { $0.contains { $0["method"] as? String == "turn/start" } }
         task.cancel()
         do { _ = try await task.value; preconditionFailure("cancel ignored") }
         catch { check(true, "cancellation closes active protocol session") }
@@ -67,13 +81,7 @@ import Foundation
         let blocked = session("stop-reading", timeout: 10)
         let huge = Data(repeating: 42, count: 2 * 1024 * 1024).base64EncodedString()
         let blockedTask = Task { try await blocked.send("Large image", image: huge) }
-        // Wait until the fixture process is really running (it logs its pid at startup) and has had time to block.
-        // Slow CI runners can take well over 300 ms to start python; cancelling earlier tests nothing.
-        let startDeadline = Date().addingTimeInterval(15)
-        while Date() < startDeadline, ((try? records("stop-reading"))?.contains { $0["pid"] != nil } ?? false) == false {
-            try await Task.sleep(for: .milliseconds(50))
-        }
-        try await Task.sleep(for: .milliseconds(300))
+        try await waitFor("stop-reading") { $0.contains { $0["ready"] as? String == "stop-reading" } }
         let beforeCancel = Date()
         blockedTask.cancel()
         do { _ = try await blockedTask.value; preconditionFailure("blocked writer ignored cancellation") }

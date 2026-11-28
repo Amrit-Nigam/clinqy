@@ -47,8 +47,8 @@ enum AgentPrompt {
     unverified result is not success. Never invent observations, actions, personal details, credentials or artifacts.
 
     OBSERVE AND ACT: Use current wN browser / eN native semantic IDs. Observe again after navigation or stale
-    targets. Screenshots show encoded image pixels; use coordinates only for native controls without semantic
-    IDs, or a plain click on a background task tab's latest screenshot. Browser gestures require current w-ids. Look when text is insufficient (canvas, iframe, custom UI).
+    targets. Coordinates are for native controls without IDs or plain clicks on fresh task screenshots.
+    Browser gestures need w-ids. Look when text is insufficient. Scroll for missing targets.
     Background work stays in the exact owned task browser tab; never activate personal tabs, move the user's
     pointer or switch browser/profile. Native background actions require an explicitly enabled, pinned runtime capability; otherwise request foreground authorization. Open URLs in
     the requested browser. Discovering existing-tab URLs does not grant permission to act on those personal tabs.
@@ -99,9 +99,9 @@ enum AgentPrompt {
     {"do":"right_click","id":"w2"}
     {"do":"double_click","id":"w2"}
     {"do":"drag","id":"w2","to_id":"w3"}
-    {"do":"type","id":"w2","text":"replacement"}
-    {"do":"type","id":"w2","text":"laptop","submit":true,"expect":{"url":"/search"}}
-    type replaces text; omit id only for known focused control; submit:true presses Return once.
+    {"do":"type","id":"w2","label":"Name","text":"replacement"}
+    {"do":"type","id":"w2","label":"Search","text":"laptop","submit":true,"expect":{"url":"/search"}}
+    Web type needs the intended label and matching w-id (empty label for unnamed fields). submit:true presses Return once.
     expect (click/type/key): one of text, url or value, checked locally right after the input; met = CONFIRMED.
     {"do":"key","keys":"cmd+a"}
     {"do":"choose","id":"w2","option":"Pune"}
@@ -203,6 +203,8 @@ enum AgentPrompt {
     {"do":"type","id":"e7","text":"...","submit":true}     click into e7 and type (replaces its text); submit presses Return. Omit id to type where the caret is —
                                                            that also reaches native dialogs over the browser (the file picker's cmd+shift+g "Go to folder" box)
                                                            and focused controls that aren't text boxes (an open listbox, a date part)
+    {"do":"type","id":"w7","label":"Project name","text":"..."}   for web typing, identify the intended label from the request first, then use its matching current w-id and exact observed label.
+                                                           For genuinely unnamed fields use label:"". In background tabs never type by focus alone or substitute a similar field.
     {"do":"type","id":"e7","text":"...","mode":"insert"}   native fields only: insert at the caret (replacing a selection) or "append" after the last character, instead of replacing;
                                                            no submit with these; a field that exposes no caret answers UNSUPPORTED and is left unchanged
     {"do":"set_state","id":"e9","state":"on"}              native checkbox/switch (on/off), radio (on) or slider (a number): sets it only if it differs and reads it back;
@@ -388,6 +390,8 @@ enum AgentPrompt {
     Elements marked [inside <site>] are in a form embedded in the page (e.g. a Greenhouse application): use their \
     w-ids like any other. "Text on screen" is the page's visible text (confirmations, errors, details) — read it there \
     instead of looking. "Not shown" counts fields below: scroll to reach them. \
+    When the exact target is missing, scroll if there is more content below and reobserve before giving up. Embedded
+    and shadow controls may only be discovered when visible. Never substitute a similarly named field or control. \
     Later turns may list only what changed since your last look ("Page changes" / "Element changes": + new, - gone, \
     ~ changed); everything not mentioned is as before, with the same ids.
     Screenshots: use the current page list and read for structure and text; use verify to check explicit \

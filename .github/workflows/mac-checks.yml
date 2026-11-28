@@ -18,6 +18,7 @@ jobs:
           bash tests/desktop-input.sh
           bash tests/observations.sh
           bash tests/background-tasks.sh
+          bash tests/stats.sh
           bash tests/native-lane.sh
           bash tests/task-context.sh
           bash tests/task-memory.sh
@@ -40,6 +41,10 @@ jobs:
           bash tests/scheduler.sh
           bash tests/router.sh
           bash tests/data-stores.sh
+      - name: Model provider contracts (local fixtures)
+        run: |
+          bash tests/codex-session.sh
+          bash tests/http-provider.sh
       - name: Build the Mac app sources
         run: swift build -c release
       - name: Extension and download routing

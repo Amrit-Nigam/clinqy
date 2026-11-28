@@ -91,6 +91,9 @@ enum Secrets { static func mask(_ text: String) -> String { text } }
         let installed = { (name: String) in apps.contains(name) }
         let lane = { (text: String) in BackgroundRouting.lane(for: text, isApp: installed) }
         check(lane("In TextEdit, type hello world and make it bold.") == .mainAgent, "TextEdit request stays native")
+        check(lane("Use TextEdit to edit the document at /tmp/clinqy-chrome-qa/local.txt") == .mainAgent,
+              "an explicit native target wins over a browser word in the file path")
+        check(lane("Use Chrome to edit the local form") == .browserJob, "use still identifies explicit browser tasks")
         check(lane("In TextEdit, paste the youtube link from https://example.com") == .mainAgent, "TextEdit names the target even with a URL")
         check(lane("in WhatsApp, send mom the youtube link") == .mainAgent, "WhatsApp app target beats a browser word")
         check(lane("msg mom hi on whatsapp") == .mainAgent, "Telegram-style msg on whatsapp is native")

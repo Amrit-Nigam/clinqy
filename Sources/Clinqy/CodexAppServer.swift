@@ -45,7 +45,8 @@ actor CodexAppServer {
     // Explicit disables are verified in effective config before any thread or inference is created.
     private static let disabledFeatures = ["apps", "plugins", "shell_tool", "unified_exec", "js_repl",
         "code_mode", "computer_use", "browser_use", "browser_use_external", "in_app_browser",
-        "in_app_local_automation", "multi_agent", "hooks", "plugin_hooks", "codex_hooks",
+        "in_app_local_automation", "multi_agent", "multi_agent_v2", "multi_agent_v2_dynamic_tools",
+        "runtime_agent_instances", "hooks", "plugin_hooks", "codex_hooks",
         "image_generation", "imagegenext", "memory_tool", "apply_patch_freeform"]
 
     init(executable: String, arguments: [String] = [], system: String, model: String = "", effort: String? = nil, timeout: TimeInterval = 120) {
@@ -265,7 +266,8 @@ actor CodexAppServer {
         if method == "item/started" || method == "item/completed", let item = params["item"] as? [String: Any] {
             let type = item["type"] as? String ?? ""
             guard ["userMessage", "agentMessage", "reasoning", "contextCompaction"].contains(type) else {
-                stop(failure("server attempted a tool in a model-only session")); return
+                let name = String(type.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_") }.prefix(40))
+                stop(failure("unexpected item in a model-only session (" + (name.isEmpty ? "unknown" : name) + ")")); return
             }
             if type == "agentMessage", let id = item["id"] as? String, let text = item["text"] as? String {
                 if messages[id] == nil { messageOrder.append(id) }; messages[id] = text

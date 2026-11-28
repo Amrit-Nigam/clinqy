@@ -20,7 +20,15 @@ import Foundation
         setenv("OPENAI_BASE_URL", base + "/cancel-wait", 1)
         let cancelChat = try APIChat(provider: .openai, system: AgentPrompt.system, model: "gpt-test")
         let waiting = Task { try await cancelChat.send("cancel delay", image: nil) }
-        try await Task.sleep(for: .milliseconds(200))
+        let clock = ContinuousClock()
+        let readyBy = clock.now.advanced(by: .seconds(5))
+        while true {
+            let (body, _) = try await URLSession.shared.data(from: URL(string: base + "/inspect")!)
+            let fixture = try JSONSerialization.jsonObject(with: body) as? [String: [[String: Any]]]
+            if fixture?["cancel-wait"]?.count == 1 { break }
+            precondition(clock.now < readyBy, "fixture did not receive the request")
+            try await Task.sleep(for: .milliseconds(20))
+        }
         let cancelledAt = Date()
         waiting.cancel()
         do { _ = try await waiting.value; preconditionFailure("retry delay ignored cancellation") }

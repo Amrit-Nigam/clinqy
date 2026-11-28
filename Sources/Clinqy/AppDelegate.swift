@@ -81,8 +81,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self else { return false }
             if test { self.queuedTestRequests.append((request, provider, receipt)); return true }
             var stripped = request
-            _ = Background.choice(&stripped)
-            guard let id = TaskStore.shared.enqueue(stripped, source: .mac, background: true) else { return false }
+            let mode = ExecutionMode.parse(&stripped)
+            guard let id = TaskStore.shared.enqueue(stripped, source: .mac, background: true, foregroundForbidden: mode.foregroundForbidden) else { return false }
             self.queuedNativeTargets[id] = RequestTarget(background: true, receipt: receipt, provider: provider)
             return true
         }
@@ -560,13 +560,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func enqueueNewRequest(_ raw: String) -> Bool {
         var request = raw
-        let explicit = Background.choice(&request)
+        let mode = ExecutionMode.parse(&request)
+        let explicit = mode.background
         let background = explicit != false && (explicit == true || BrowserTaskRouting.isBrowserTask(request))
         // A background request that is an app task ("in the background: in TextEdit, …") runs on this agent's
         // native lane, queued behind the current run if needed; only browser tasks become isolated jobs.
         if background, BackgroundRouting.lane(for: request) == .mainAgent {
             if agent.isRunning {
-                guard let id = TaskStore.shared.enqueue(request, files: newRequestTarget.files, source: .mac, background: true) else { return false }
+                guard let id = TaskStore.shared.enqueue(request, files: newRequestTarget.files, source: .mac, background: true, foregroundForbidden: mode.foregroundForbidden) else { return false }
                 var target = newRequestTarget; target.background = true
                 queuedNativeTargets[id] = target
                 return true

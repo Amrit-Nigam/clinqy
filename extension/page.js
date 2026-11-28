@@ -1,7 +1,7 @@
 // Runs inside web pages (in the extension's isolated world). Installed by background.js before each command;
 // all page-side logic lives here so helpers are available to every command.
 (() => {
-  const HELPER_VERSION = 10;
+  const HELPER_VERSION = 14;
   const waits = new Set();
   function cancelWaits() { for (const cancel of [...waits]) cancel(); }
   if (window.__clinqy?.protocolVersion === 7 && window.__clinqy?.version === HELPER_VERSION) return;
@@ -55,26 +55,20 @@ function topAt(x, y) {
   return top;
 }
 
-// Would a real click at the element's centre land on it (not on a sticky footer, backdrop or popup over it)?
-function hitAt(el) {
-  const r = el.getBoundingClientRect();
-  const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
-  if (r.width < 1 || r.height < 1 || cx < 0 || cy < 0 || cx >= innerWidth || cy >= innerHeight) return false;
-  const top = topAt(cx, cy);
-  return !!top && (within(el, top) || within(top, el));
-}
-
 // A viewport point where a real click lands on the element: the centre, else the first of a few spots around it
 // that isn't covered (a badge over a button's middle, a half-hidden row). null = covered everywhere.
 function hitPoint(el) {
-  const r = el.getBoundingClientRect();
-  if (r.width < 1 || r.height < 1) return null;
   const spots = [[0.5, 0.5], [0.3, 0.5], [0.7, 0.5], [0.5, 0.3], [0.5, 0.7], [0.15, 0.5], [0.85, 0.5], [0.25, 0.25], [0.75, 0.75]];
-  for (const [fx, fy] of spots) {
-    const x = r.left + r.width * fx, y = r.top + r.height * fy;
-    if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) continue;
-    const top = topAt(x, y);
-    if (top && (within(el, top) || within(top, el))) return { x, y };
+  // Inline elements may wrap. Their bounding box includes the blank space between the actual fragments.
+  for (const r of el.getClientRects()) {
+    const left = Math.max(0, r.left), right = Math.min(innerWidth, r.left + r.width);
+    const top = Math.max(0, r.top), bottom = Math.min(innerHeight, r.top + r.height);
+    if (right - left < 1 || bottom - top < 1) continue;
+    for (const [fx, fy] of spots) {
+      const x = left + (right - left) * fx, y = top + (bottom - top) * fy;
+      const hit = topAt(x, y);
+      if (hit && within(el, hit)) return { x, y };
+    }
   }
   return null;
 }
@@ -160,7 +154,7 @@ function scrollBoxOf(el, memo) {
 // the rect we read next stale). If a sticky header/footer inside a scrolling modal still covers it, centre it.
 function reveal(el) {
   el.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
-  if (hitAt(el)) return;
+  if (hitPoint(el)) return;
   const box = scrollBoxOf(el);
   if (box) {
     const br = box.getBoundingClientRect(), r = el.getBoundingClientRect();
@@ -341,10 +335,10 @@ function describe(el) {
   const isField = tag === "input" || tag === "textarea" || tag === "select";
   const labelText = isField && el.labels && el.labels[0] ? el.labels[0].innerText.replace(el.innerText || "", "") : "";
   const listbox = role === "listbox" || (role === "combobox" && tag !== "input");
-  const text = squash(el.getAttribute("aria-label") || labelledBy(el) || (isField || listbox ? "" : el.innerText) || labelText ||
+  const editable = tag === "input" || tag === "textarea" || el.isContentEditable || /textbox|combobox|searchbox/.test(role);
+  const text = squash(el.getAttribute("aria-label") || labelledBy(el) || (isField || editable || listbox ? "" : el.innerText) || labelText ||
     el.getAttribute("placeholder") || el.title || el.getAttribute("alt") || el.name || (tag === "button" || tag === "a" ? el.innerText : "") ||
     (tag === "input" && el.type === "submit" ? el.value : "") || "").slice(0, 100);
-  const editable = tag === "input" || tag === "textarea" || el.isContentEditable || /textbox|combobox|searchbox/.test(role);
   const tickable = /^(checkbox|radio|switch)$/.test(role) || el.getAttribute("aria-checked") !== null;
   if (!text && tickable && !editable) {
     const caption = tickCaption(el).slice(0, 100);
@@ -447,6 +441,12 @@ function snapshot() {
   observedGeometry={width:vw,height:vh,x:scrollX,y:scrollY};
   const seen = new Set(), listed = new Set();
   const out = [], picked = [], sigs = [];
+  const belowLabels = new Set();
+  const fieldHint = (el, labels, cap) => {
+    if (labels.size >= cap || !boxShown(el)) return;
+    const d = describe(el);
+    if (d?.editable && d.text) labels.add(d.text);
+  };
   const act = deepActive();
   let above = 0, below = 0, skipped = 0, truncated = false;
   const boxOf = new Map(), boxRects = new Map(), panes = new Map();
@@ -480,16 +480,26 @@ function snapshot() {
         if (!br) { br = box.getBoundingClientRect(); boxRects.set(box, br); }
         if (br.bottom > 0 && br.top < vh && (r.bottom <= br.top + 2 || r.top >= br.bottom - 2)) {
           if (countable(el)) {
-            const p = panes.get(box) || { above: 0, below: 0 };
-            if (r.bottom <= br.top + 2) p.above++; else p.below++;
+            const p = panes.get(box) || { above: 0, below: 0, labels: new Set() };
+            if (r.bottom <= br.top + 2) p.above++;
+            else {
+              p.below++;
+              fieldHint(el, p.labels, 3);
+            }
             panes.set(box, p);
           }
           continue;
         }
       }
       if (r.bottom < 0 || r.top > vh) {
-        // Off screen: just count fields and buttons, so the model knows to scroll.
-        if (countable(el)) { if (r.bottom < 0) above++; else below++; }
+        if (countable(el)) {
+          if (r.bottom < 0) above++;
+          else {
+            below++;
+            // Nearby field names tell the model what a scroll can reveal. No values or action IDs leave this branch.
+            if (r.top < vh * 2 && r.left < vw && r.right > 0) fieldHint(el, belowLabels, 8);
+          }
+        }
         continue;
       }
       if (r.right < 0 || r.left > vw) continue;
@@ -501,7 +511,7 @@ function snapshot() {
       const cx = Math.min(vw - 1, Math.max(0, r.left + r.width / 2)), cy = Math.min(vh - 1, Math.max(0, r.top + r.height / 2));
       const top = document.elementFromPoint(cx, cy);
       // Covered only if no spot on it can be clicked (a badge over a button's middle leaves its sides free).
-      const covered = top && !(within(el, top) || within(top, el)) && !hitPoint(el);
+      const covered = top && !within(el, top) && !hitPoint(el);
       const { tag, role, text } = d;
       const item = { i: out.length, role, text, x: r.left, y: r.top, w: r.width, h: r.height };
       if (d.editable) {
@@ -557,11 +567,13 @@ function snapshot() {
   keys(out, picked);
   const paneList = [];
   for (const [box, p] of panes) {
-    try { paneList.push({ ...paneName(box), above: p.above, below: p.below }); } catch {}
+    try { paneList.push({ ...paneName(box), above: p.above, below: p.below, belowLabels: [...p.labels] }); } catch {}
     above += p.above; below += p.below;
   }
   let headings = [], messages = [], text = "", frames = [];
-  try { headings = [...document.querySelectorAll("h1,h2,h3")].map((h) => squash(h.innerText)).filter(Boolean).slice(0, 12); } catch {}
+  try { headings = [...document.querySelectorAll("h1,h2,h3")]
+    .filter(h => h.getClientRects().length && getComputedStyle(h).visibility === "visible")
+    .map((h) => squash(h.innerText)).filter(Boolean).slice(0, 12); } catch {}
   try { messages = pageMessages(); } catch {}
   try { text = visibleText(listed, 120); } catch {}
   try { frames = frameBoxes().frames; } catch {}
@@ -573,7 +585,7 @@ function snapshot() {
     screen: { x: screenX, y: screenY, ow: outerWidth, oh: outerHeight, zoom: devicePixelRatio },
     scroll: (() => { const el = scroller(); return el ? { y: el.scrollTop, max: el.scrollHeight - el.clientHeight }
                                                      : { y: scrollY, max: document.documentElement.scrollHeight - vh }; })(),
-    headings, elements: out, messages, text, frames, above, below, panes: paneList, truncated, skipped,
+    headings, elements: out, messages, text, frames, above, below, belowLabels: [...belowLabels], panes: paneList, truncated, skipped,
     ms: Math.round(performance.now() - started),
   };
 }

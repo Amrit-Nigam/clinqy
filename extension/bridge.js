@@ -4,7 +4,7 @@ const URL_ = "ws://127.0.0.1:47823";
 // This script's own version, kept equal to manifest.json's. Chrome can keep running an older copy of the worker after
 // a reload (the manifest is re-read, the script isn't), so the app checks this one, not the manifest's.
 const SCRIPT_VERSION = "1.9.16";
-const SCRIPT_BUILD = "2026-11-browser-reliability-2";
+const SCRIPT_BUILD = "2026-11-browser-reliability-4";
 const CAPABILITIES = ["document-tokens", "task-ownership", "condition-waits", "activity-phases", "cooperative-cancellation", "upload-readback", "html-range-state", "effect-receipts", "adopted-tabs"];
 let socket = null;
 let retry = 1000;
@@ -365,8 +365,9 @@ async function snapshot(tab) {
   // A new document in an adopted tab needs the user-input watcher again before Clinqy acts in it.
   if (await isAdopted(tab.id)) await armUserWatch(tab.id, true);
   if (coverage.length) extraText.push("[frames not read: " + coverage.map((c) => `${c.frame} (${c.reason})`).join("; ") + "]");
+  const viewportText = top.text;
   if (extraText.length) top.text = [top.text, ...extraText].filter(Boolean).join(" · ").slice(0, 2400);
-  return { ...top, snapshotID, elements, tabId: tab.id, active: !!tab.active, frameCoverage: coverage };
+  return { ...top, viewportText, snapshotID, elements, tabId: tab.id, active: !!tab.active, frameCoverage: coverage };
 }
 
 // A frame's box, and every ancestor's, must still be where the observation saw it: same node, same geometry.
@@ -1386,6 +1387,13 @@ async function handleCommand(msg) {
       const top = statuses.find(({ frameId }) => frameId === 0);
       if (!top || (top.result.frame && !leaves.length))
         throw new Error("the focused embedded document cannot be verified; take a new look before input");
+    }
+    if (msg.cmd === "cdpType" && Number.isInteger(msg.index)) {
+      const { frameId, local } = await route(tab.id, msg.index);
+      if (frameId !== 0 && !(await frameChainStable(tab.id, map, frameId)))
+        throw new Error("the embedded frame moved or was replaced; take a new look");
+      const { active } = await call(tab.id, frameId, "isActive", [local]);
+      if (!active) throw new Error("the focused field no longer matches the typing target; take a new look");
     }
     if (msg.cmd === "cdpClick" && Number.isInteger(msg.index)) {
       const { frameId, local } = await route(tab.id, msg.index);

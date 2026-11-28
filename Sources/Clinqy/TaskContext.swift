@@ -65,12 +65,12 @@ enum BackgroundRouting {
         BrowserTaskRouting.isBrowserTask(request) && namedNativeApp(in: request, isApp: isApp) == nil ? .browserJob : .mainAgent
     }
 
-    /// The non-browser app the request names as the place to work ("in TextEdit", "on whatsapp", "using Notes",
+    /// The non-browser app the request names as the place to work ("in TextEdit", "on whatsapp", "use Notes",
     /// "open Slack"), lowercased; nil when it names none or only a browser / a web version ("WhatsApp Web").
     static func namedNativeApp(in request: String, isApp: ((String) -> Bool)? = nil) -> String? {
         let lookup = isApp ?? installedApp
         let word = #"[\p{L}\p{N}][\p{L}\p{N}.+&'’-]*"#
-        let pattern = #"(?i)\b(?:in|on|using|via|inside|within|through|into|open|launch)\s+(?:the\s+|my\s+)?(?=("# + word + #"(?:[ \t]+"# + word + #"){0,3}))"#
+        let pattern = #"(?i)\b(?:in|on|use|using|via|inside|within|through|into|open|launch)\s+(?:the\s+|my\s+)?(?=("# + word + #"(?:[ \t]+"# + word + #"){0,3}))"#
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
         for match in regex.matches(in: request, range: NSRange(request.startIndex..., in: request)) {
             guard let r = Range(match.range(at: 1), in: request) else { continue }

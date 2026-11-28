@@ -88,6 +88,7 @@ final class TaskStore: ObservableObject {
         var outputs: [String]?
         var requirements: [Requirement]?
         var pendingProvenance: PendingProvenance?
+        var foregroundForbidden: Bool?
         var pendingActionID: UUID?
         var checklist: [ChecklistItem]?
         var phaseTimings: [String: Double]?
@@ -201,18 +202,19 @@ final class TaskStore: ObservableObject {
     var recovery: [Record] { records.filter { $0.state == .interrupted || ($0.state == .queued && $0.requiresReview) } }
 
     @discardableResult
-    func enqueue(_ request: String, files: [URL] = [], source: Source, background: Bool = true, conversationID: Int64? = nil, idempotencyKey: String? = nil, parentID: UUID? = nil) -> UUID? {
+    func enqueue(_ request: String, files: [URL] = [], source: Source, background: Bool = true, conversationID: Int64? = nil, idempotencyKey: String? = nil, parentID: UUID? = nil, foregroundForbidden: Bool = false) -> UUID? {
         if let idempotencyKey {
             if let existing = records.first(where: { $0.dispatchKey == idempotencyKey }) { return existing.id }
             if let existing = stored("SELECT payload FROM tasks WHERE json_extract(payload, '$.dispatchKey')=? LIMIT 1", [idempotencyKey]).first { return existing.id }
         }
         let clean = redact(request)
-        let item = Record(request: clean, files: files.map(\.path), source: source, background: background,
+        let item = Record(request: clean, files: files.map(\.path), source: source, background: foregroundForbidden || background,
                           requiresReview: clean != request, conversationID: conversationID,
                           reviewReason: clean != request ? "Private values were removed from this request. Rewrite it without secrets before running it." : nil)
         var scheduled = item
         scheduled.dispatchKey = idempotencyKey
         scheduled.parentID = parentID
+        if foregroundForbidden { scheduled.foregroundForbidden = true }
         guard !corrupt else { return nil }
         do { try persist(scheduled); records.append(scheduled); positions[scheduled.id] = records.count - 1; trimPublishedRecords(); storageError = nil }
         catch { storageError = "Couldn't save task state. Work is stopped to preserve safe recovery."; return nil }
@@ -256,6 +258,16 @@ final class TaskStore: ObservableObject {
         return true
     }
 
+    @discardableResult
+    func requireBackground(_ id: UUID) -> Bool {
+        guard let item = record(id), !item.state.terminal else { return false }
+        guard item.foregroundForbidden != true else { return true }
+        return change(id) {
+            $0.foregroundForbidden = true
+            $0.background = true
+        }
+    }
+
     /// Explicitly review a restored queued request without consuming a slot before it can run.
     @discardableResult
     func reviewQueued(_ id: UUID) -> Bool {
@@ -267,6 +279,7 @@ final class TaskStore: ObservableObject {
     @discardableResult
     func update(_ id: UUID?, state: State? = nil, stage: String? = nil, completedSteps: Int? = nil, background: Bool? = nil) -> Bool {
         guard let id, let item = record(id), !item.state.terminal else { return id == nil }
+        guard background != false || item.foregroundForbidden != true else { return false }
         return change(id) {
             if let state { $0.state = state }
             if let stage { $0.stage = redact(stage) }
@@ -307,20 +320,28 @@ final class TaskStore: ObservableObject {
         // Legacy callers omit the dispatch ID. A readback must never borrow the reservation of
         // an earlier uncertain mutation merely because that reservation is still pending.
         let ticket = actionID ?? (item.pendingAction == kind ? item.pendingActionID : nil)
-        return change(id, journal: { db in
+        let ownsReservation = ticket != nil && item.pendingActionID == ticket && item.pendingAction == kind
+        let journal: ((SQLiteDatabase) throws -> Void)? = ownsReservation ? { db in
             if let ticket, let row = try db.rows("SELECT payload FROM action_journal WHERE id=? AND task_id=?", [ticket.uuidString, id.uuidString]).first {
                 var entry = try JSONDecoder().decode(ActionEntry.self, from: Data(row[0].utf8))
                 entry.state = outcome.isConfirmed ? .confirmed : outcome.delivery == .unknown ? .unknown : outcome.needsVerification ? .unverified : .rejected
                 entry.finishedAt = Date()
                 try self.persistEntry(entry, in: db)
             }
-        }) {
-            if (actionID == nil && $0.pendingAction == kind) || (actionID != nil && $0.pendingActionID == actionID) { $0.pendingAction = nil }
+        } : nil
+        return change(id, journal: journal) {
             $0.completedSteps = completedSteps
             $0.lastActionOutcome = outcome
             if outcome.isConfirmed { $0.lastConfirmedStep = kind }
-            if outcome.needsVerification { $0.unverifiedAction = kind; $0.pendingProvenance = provenance; $0.pendingActionID = ticket }
-            else if $0.unverifiedAction == nil, $0.pendingActionID == ticket { $0.pendingActionID = nil; $0.pendingProvenance = nil }
+            guard ownsReservation else { return }
+            $0.pendingAction = nil
+            if outcome.needsVerification {
+                $0.unverifiedAction = kind
+                if let provenance { $0.pendingProvenance = provenance }
+            } else {
+                $0.pendingActionID = nil
+                $0.pendingProvenance = nil
+            }
         }
     }
     func actionHistory(_ id: UUID, limit: Int = 100) -> [ActionEntry] {

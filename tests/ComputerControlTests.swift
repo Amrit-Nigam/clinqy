@@ -7,6 +7,56 @@ import CryptoKit
         func check(_ condition: Bool, _ label: String) {
             precondition(condition, label); checks += 1
         }
+        check(!RunLoopProgress.stalled(screenUnchanged: true, failures: 0, scrollAdvanced: true),
+              "a confirmed pane scroll advances even if the same controls remain visible")
+        check(RunLoopProgress.stalled(screenUnchanged: true, failures: 0, scrollAdvanced: false),
+              "an unchanged screen and scroll position still count toward the loop limit")
+        check(RunLoopProgress.stalled(screenUnchanged: false, failures: 1, scrollAdvanced: true),
+              "an earlier scroll does not hide a later action failure in the same batch")
+        check(ActionContract.mayInspectWhilePending(["do": "image", "index": 1]), "image inspection may run during recovery")
+        check(!ActionContract.mayInspectWhilePending(["do": "image", "index": 1, "send": true]), "photo delivery may not bypass recovery")
+        check(ActionContract.validate(["do": "image", "send": 1]) != nil, "numeric send flag is refused")
+        let labeledType: [String: Any] = ["do": "type", "id": "w1", "label": "Project name", "text": "Release draft"]
+        check(ActionContract.validate(labeledType) == nil, "type accepts an explicit browser field label")
+        check(ActionContract.browserTypeProblem(labeledType, observedLabel: "Draft editor", requireLabel: true) != nil,
+              "a legitimate ID for the wrong field cannot receive input")
+        check(ActionContract.browserTypeProblem(labeledType, observedLabel: "Project\u{00a0} Name", requireLabel: true) == nil,
+              "field label matching tolerates case and normalizes whitespace")
+        check(ActionContract.browserTypeProblem(labeledType, observedLabel: "Name", requireLabel: true) != nil,
+              "a partial label cannot authorize input")
+        check(ActionContract.browserTypeProblem(["id": "w1"], observedLabel: "Project name", requireLabel: true) != nil,
+              "model-generated web typing requires a label")
+        check(ActionContract.browserTypeProblem(["id": "w1"], observedLabel: "Project name", requireLabel: false) == nil,
+              "saved workflows can still type through their previously resolved targets")
+        check(ActionContract.browserTypeProblem(["label": "Project name"], observedLabel: nil, requireLabel: true) != nil,
+              "focused typing cannot bypass the model's ID check")
+        check(ActionContract.browserTypeProblem(["id": "w1", "label": ""], observedLabel: "", requireLabel: true) == nil,
+              "an explicitly unnamed field can still be entered by its observed ID")
+        check(ActionContract.validate(["do": "type", "id": "e1", "label": "Name"]) != nil,
+              "a browser label is never ignored on native typing")
+        var required = RequiredActionFailures()
+        required.record(key: "label-click", kind: "click", outcome: .refused, rejectedProposal: true)
+        check(required.isEmpty, "an invalid input proposal refused before dispatch does not become a required effect")
+        required.record(key: "a", kind: "type", outcome: .failed)
+        required.record(key: "other", kind: "type", outcome: .confirmed)
+        check(required.kinds == ["type"], "unrelated successful input does not erase failed work")
+        required.record(key: "a", kind: "type", outcome: .unverified)
+        check(required.kinds == ["type"], "unverified retry does not prove the required change")
+        required.record(key: "a", kind: "type", outcome: .confirmed)
+        check(required.kinds.isEmpty, "confirmed retry resolves the failed work")
+        required.record(key: "b", kind: "click", outcome: .failed, evidenceKey: "tab1:Saved")
+        required.confirm(evidenceKey: "tab2:Saved")
+        check(required.kinds == ["click"], "same text in another tab cannot resolve failed work")
+        required.confirm(evidenceKey: "tab1:Saved")
+        check(required.isEmpty, "matching scoped postcondition can confirm an alternate route")
+        let menuText = "Open local menuLocal menu ready"
+        let viewportMenu = "Open local menu · Local menu ready"
+        check(VerificationEvidence.browserReadShows("Local menu ready", document: menuText, viewport: viewportMenu),
+              "fresh DOM text preserves the boundary between a button and its inline confirmation")
+        check(!VerificationEvidence.browserReadShows("paid", document: "unpaid", viewport: "Payment · unpaid"),
+              "the viewport source still requires a whole-word match")
+        check(!VerificationEvidence.browserReadShows("Local menu ready", document: menuText, viewport: nil),
+              "joined words alone do not prove the confirmation")
         let now = Date(timeIntervalSince1970: 1000)
         check(VisualEvidencePolicy.accepts(run: "r", observedRun: "r", sameTarget: true, observedAt: now, actionAt: now.addingTimeInterval(-1)), "fresh scoped evidence accepted")
         check(!VisualEvidencePolicy.accepts(run: "r", observedRun: "old", sameTarget: true, observedAt: now, actionAt: now.addingTimeInterval(-1)), "previous run evidence refused")
@@ -157,6 +207,10 @@ import CryptoKit
         check(VerificationEvidence.occurrences("ab", in: "ab ab abc ab") == 3, "whole-word occurrences")
         // Inline expect.
         check(ActionExpectation.problem(["text": "Added"]) == nil && ActionExpectation.problem("Added") == nil, "expect forms accepted")
+        let previewExpectation = ActionExpectation(kind: .text, value: "Preview ready")
+        check(previewExpectation.matchesAppearanceWait(["for": "Preview ready"]), "waiting for the exact expected text can trigger verification")
+        check(!previewExpectation.matchesAppearanceWait(["for": "Preview ready", "gone": true]), "a disappearance cannot verify an appearance")
+        check(!previewExpectation.matchesAppearanceWait(["for": "Preview", "condition": ["kind": "title"]]), "other waits do not verify an explicit expectation")
         check(ActionExpectation.problem(["text": "A", "url": "/b"]) != nil && ActionExpectation.problem(["title": "x"]) != nil && ActionExpectation.problem(["text": ""]) != nil, "malformed expect refused")
         check(ActionContract.validate(["do": "click", "id": "w1", "expect": ["url": "/cart"]]) == nil, "click accepts expect")
         check(ActionContract.validate(["do": "type", "id": "w1", "text": "x", "expect": ["value": "x"]]) == nil, "type accepts expect")
@@ -241,8 +295,21 @@ import CryptoKit
         check(!NativeWindowHierarchy.contains("otherField", root: "main", parents: { graph[$0] ?? [] }, equal: ==), "another window in the same app is still rejected")
         check(!NativeWindowHierarchy.contains("cycle", root: "main", parents: { graph[$0] ?? [] }, equal: ==), "cyclic accessibility parents fail safely")
         check(NativeWindowHierarchy.contains("main", root: "main", parents: { graph[$0] ?? [] }, equal: ==), "exact observed root remains valid")
+        check(ActionOutcome.unverified.holdsFurtherInput(consequential: false, hasExpectation: true), "a missed explicit postcondition keeps ordinary delivered input pending")
+        check(!ActionOutcome.unverified.holdsFurtherInput(consequential: false, hasExpectation: false), "ordinary actions without a required postcondition can continue")
+        check(ActionOutcome.uncertain.holdsFurtherInput(consequential: false, hasExpectation: false), "unknown delivery still holds input")
+        check(!ActionOutcome.confirmed.holdsFurtherInput(consequential: true, hasExpectation: true), "confirmed postconditions do not hold input")
         check(TaskCompletionPolicy.reportsFailure("I couldn't send the screenshot to WhatsApp."), "explicit failed send cannot be labelled successful")
         check(TaskCompletionPolicy.reportsFailure("Unable to attach the image."), "blocked attachment is a failed result")
+        check(TaskCompletionPolicy.reportsFailure("I don’t see an Embedded form, so I couldn’t fill it."), "a model admitting it did not fill the field cannot report success")
+        check(TaskCompletionPolicy.reportsFailure("I couldn't find the requested field."), "an unfound target is a failed result")
+        check(TaskCompletionPolicy.reportsFailure("I couldn’t reliably identify the project-name input; the workflow is incomplete."),
+              "an explicit inability to identify a control cannot report success")
+        check(TaskCompletionPolicy.reportsFailure("I can’t confirm the Name field has been filled."), "explicitly unverified work cannot report success")
+        check(!TaskCompletionPolicy.reportsFailure("The page says ‘I couldn’t fill it.’"), "quoted page content is not a model failure")
+        check(TaskCompletionPolicy.shouldSearchBelow("I don’t see the field", hasMoreBelow: true, alreadyPrompted: false), "a missing target gets one next-viewport search")
+        check(!TaskCompletionPolicy.shouldSearchBelow("I don’t see the field", hasMoreBelow: true, alreadyPrompted: true), "missing-target recovery is bounded")
+        check(!TaskCompletionPolicy.shouldSearchBelow("I couldn't confirm the submission", hasMoreBelow: true, alreadyPrompted: false), "unknown delivery does not start a target search")
         check(!TaskCompletionPolicy.reportsFailure("Sent the photo and verified it in the chat."), "verified successful send remains successful")
         check(!TaskCompletionPolicy.requestsWriteUp("Send me a screenshot of Cursor app"), "standalone screenshot does not force a document")
         check(!TaskCompletionPolicy.requestsWriteUp("Send it on WhatsApp\n\nPrevious Telegram task: Create a doc and paste screenshots"), "follow-up context cannot force a new write-up")
