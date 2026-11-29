@@ -36,7 +36,13 @@ final class BrowserBridge: ObservableObject {
     }
 
     /// A scrolling box (usually a modal's body) with fields/buttons scrolled out of it.
-    struct Pane { let name: String; let modal: Bool; let above: Int; let below: Int }
+    struct Pane {
+        let name: String
+        let modal: Bool
+        let above: Int
+        let below: Int
+        var belowLabels: [String] = []
+    }
 
     struct Page {
         let connection: ObjectIdentifier
@@ -51,8 +57,10 @@ final class BrowserBridge: ObservableObject {
         var messages: [String] = []
         /// Visible text that isn't an element (confirmations, details, prices).
         var text = ""
+        var viewportText: String?
         /// Fields/buttons above and below the visible part (so the model knows to scroll).
         var above = 0, below = 0
+        var belowLabels: [String] = []
         /// document.readyState ("loading" = still arriving).
         var ready = "complete"
         /// Why the page couldn't be read, when it couldn't (never just "0 elements").
@@ -276,7 +284,7 @@ final class BrowserBridge: ObservableObject {
     /// The extension version this app was built with (extension/manifest.json). A browser still running an older
     /// copy is told to reload it from disk, once per version, so updates never need a manual reload.
     static let extensionVersion = "1.9.16"
-    static let extensionBuild = "2026-11-browser-reliability-2"
+    static let extensionBuild = "2026-11-browser-reliability-4"
     /// Reloads asked for, per old version. Each browser on that version needs its own (asking once per version left a
     /// second browser running its old worker); the cap keeps a browser that stays old from being reloaded forever.
     private var reloadAsked: [String: Int] = [:]
@@ -1109,8 +1117,11 @@ final class BrowserBridge: ObservableObject {
     /// "in the “Apply to Acme” dialog: 4 fields/buttons below (scroll moves the dialog)". nil when there are none.
     static func paneSummary(_ page: Page) -> String? {
         let parts = page.panes.filter { $0.above + $0.below > 0 }.map { p -> String in
-            let name = p.name.isEmpty ? (p.modal ? "the dialog" : "a scrolling panel") : "the “\(p.name)” \(p.modal ? "dialog" : "panel")"
-            return "in \(name): \(p.above) above, \(p.below) below\(p.modal ? " (scroll moves the dialog)" : "")"
+            let name = p.name.isEmpty ? (p.modal ? "the dialog" : "a scrolling panel") : p.name.debugDescription
+            let hint = p.belowLabels.isEmpty
+                ? (p.modal ? " (scroll moves the dialog)" : "")
+                : " (scroll inside it to reach " + p.belowLabels.map { $0.debugDescription }.joined(separator: ", ") + ")"
+            return "in \(name): \(p.above) above, \(p.below) below" + hint
         }
         return parts.isEmpty ? nil : parts.joined(separator: "; ")
     }
@@ -1158,14 +1169,17 @@ final class BrowserBridge: ObservableObject {
                                dropdown: e["dropdown"] as? Bool == true)
         }
         let panes = (r["panes"] as? [[String: Any]] ?? []).map {
-            Pane(name: $0["name"] as? String ?? "", modal: $0["modal"] as? Bool == true, above: $0["above"] as? Int ?? 0, below: $0["below"] as? Int ?? 0)
+            Pane(name: $0["name"] as? String ?? "", modal: $0["modal"] as? Bool == true, above: $0["above"] as? Int ?? 0, below: $0["below"] as? Int ?? 0,
+                 belowLabels: Array(($0["belowLabels"] as? [String] ?? []).prefix(3)))
         }
         return Page(connection: connection, url: r["url"] as? String ?? "", title: r["title"] as? String ?? "",
                     viewport: CGSize(width: (vp?["w"] as? NSNumber)?.doubleValue ?? 1, height: (vp?["h"] as? NSNumber)?.doubleValue ?? 1),
                     scrollY: (scroll?["y"] as? NSNumber)?.doubleValue ?? 0, scrollMax: (scroll?["max"] as? NSNumber)?.doubleValue ?? 0,
                     headings: r["headings"] as? [String] ?? [], elements: els,
                     messages: r["messages"] as? [String] ?? [], text: r["text"] as? String ?? "",
-                    above: r["above"] as? Int ?? 0, below: r["below"] as? Int ?? 0, ready: r["ready"] as? String ?? "complete",
+                    viewportText: r["viewportText"] as? String,
+                    above: r["above"] as? Int ?? 0, below: r["below"] as? Int ?? 0,
+                    belowLabels: Array((r["belowLabels"] as? [String] ?? []).prefix(8)), ready: r["ready"] as? String ?? "complete",
                     problem: r["error"] as? String, estimatedArea: Self.estimate(r), panes: panes, tabId: r["tabId"] as? Int,
                     documentID: r["documentID"] as? String, snapshotID: r["snapshotID"] as? String,
                     unreadFrames: (r["frameCoverage"] as? [[String: Any]] ?? []).map { "\($0["frame"] ?? "frame") (\($0["reason"] ?? "unreadable"))" })

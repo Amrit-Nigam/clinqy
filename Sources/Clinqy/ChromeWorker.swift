@@ -1,4 +1,5 @@
 import AppKit
+import CoreFoundation
 
 /// CDP connection to a browser owned by Clinqy. No accessibility, global keyboard or foreground-window fallback.
 @MainActor
@@ -559,20 +560,6 @@ final class ChromeWorker {
                 }
                 for frame in tab.frames { _ = try await call(tab, frame: frame, function: "check") }
             }
-            if command == "cdpClick", let index = args["index"] as? Int {
-                guard let element = tab.elements[index] else { throw WorkerCDP.error("The click target is stale. Take a new look.") }
-                let liveOffset = try await placement(element.frame, tab: tab)
-                guard !liveOffset.moved(from: element.offset) else {
-                    throw WorkerCDP.error("The embedded frame moved. Take a new look before clicking.")
-                }
-                let located = try await call(tab, frame: element.frame, function: "locate", args: [element.local])
-                guard located["hit"] as? Bool == true, located["still"] as? Bool == true,
-                      let x = (args["x"] as? NSNumber)?.doubleValue, let y = (args["y"] as? NSNumber)?.doubleValue,
-                      let px = (located["px"] as? NSNumber)?.doubleValue, let py = (located["py"] as? NSNumber)?.doubleValue,
-                      abs(x - element.offset.point(px, py).x) <= 2, abs(y - element.offset.point(px, py).y) <= 2 else {
-                    throw WorkerCDP.error("The click target moved or was covered. Take a new look.")
-                }
-            }
         }
         switch command {
         case "dialogPolicy":
@@ -654,8 +641,36 @@ final class ChromeWorker {
             }
             return ["delivered": true, "verified": false]
         case "cdpClick":
-            let (session, spot) = try await inputTarget(tab, frame: (args["index"] as? Int).flatMap { tab.elements[$0]?.frame },
-                                                         x: (args["x"] as? NSNumber)?.doubleValue ?? 0, y: (args["y"] as? NSNumber)?.doubleValue ?? 0)
+            guard let numberX = args["x"] as? NSNumber, CFGetTypeID(numberX) != CFBooleanGetTypeID(),
+                  let numberY = args["y"] as? NSNumber, CFGetTypeID(numberY) != CFBooleanGetTypeID(),
+                  numberX.doubleValue.isFinite, numberY.doubleValue.isFinite else {
+                throw WorkerCDP.error("A worker click needs two finite numeric coordinates.")
+            }
+            let x = numberX.doubleValue, y = numberY.doubleValue
+            let frame: String?
+            if let rawIndex = args["index"] {
+                guard let number = rawIndex as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+                      let index = number as? Int, let element = tab.elements[index] else {
+                    throw WorkerCDP.error("The click target is stale. Take a new look.")
+                }
+                let liveOffset = try await placement(element.frame, tab: tab)
+                guard !liveOffset.moved(from: element.offset) else {
+                    throw WorkerCDP.error("The embedded frame moved. Take a new look before clicking.")
+                }
+                let located = try await call(tab, frame: element.frame, function: "locate", args: [element.local])
+                guard located["hit"] as? Bool == true, located["still"] as? Bool == true,
+                      let px = (located["px"] as? NSNumber)?.doubleValue, let py = (located["py"] as? NSNumber)?.doubleValue,
+                      abs(x - element.offset.point(px, py).x) <= 2, abs(y - element.offset.point(px, py).y) <= 2 else {
+                    throw WorkerCDP.error("The click target moved or was covered. Take a new look.")
+                }
+                frame = element.frame
+            } else {
+                guard let top = tab.frames.first else { throw WorkerCDP.error("Take a worker page snapshot first") }
+                let guarded = try await call(tab, frame: top, function: "coordinateGuard", args: [x, y])
+                guard guarded["ok"] as? Bool == true else { throw WorkerCDP.error("The coordinate could not be verified. Take a new look.") }
+                frame = nil
+            }
+            let (session, spot) = try await inputTarget(tab, frame: frame, x: x, y: y)
             func mouse(_ type: String, _ button: String, _ buttons: Int, _ count: Int?) async throws {
                 var event: [String: Any] = ["type": type, "button": button, "buttons": buttons, "x": spot.x, "y": spot.y]
                 if let count { event["clickCount"] = count }

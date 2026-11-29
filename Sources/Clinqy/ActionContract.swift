@@ -21,7 +21,7 @@ enum ActionContract {
         "right_click": Spec(keys: ["id", "x", "y"]),
         "double_click": Spec(keys: ["id", "x", "y"]),
         "drag": Spec(keys: ["id", "x", "y", "to_id", "to_x", "to_y"]),
-        "type": Spec(keys: ["id", "text", "submit", "mode", "expect"]),
+        "type": Spec(keys: ["id", "label", "text", "submit", "mode", "expect"]),
         "set_state": Spec(keys: ["id", "state", "text", "target"]),
         "set_value": Spec(keys: ["id", "value"]),
         "secondary_action": Spec(keys: ["id", "action"]),
@@ -34,6 +34,8 @@ enum ActionContract {
         "menu": Spec(keys: ["path"]),
         "delegate": Spec(keys: ["jobs"]),
         "collect": Spec(keys: ["ids", "wait", "timeout"]),
+        "image": Spec(keys: ["index", "path", "send", "caption"]),
+        "snap": Spec(keys: ["send", "caption"]),
         "look": Spec(keys: ["query", "role"]),
         "plan": Spec(keys: ["steps", "supersede"]),
         "capabilities": Spec(keys: ["query"]),
@@ -93,6 +95,23 @@ enum ActionContract {
         }.joined(separator: "\n")
     }
 
+    static func sendsImage(_ action: [String: Any]) -> Bool {
+        (action["do"] as? String)?.lowercased() == "image" && sendsPhoto(action)
+    }
+
+    static func sendsPhoto(_ action: [String: Any]) -> Bool {
+        let kind = (action["do"] as? String)?.lowercased()
+        return (kind == "image" || kind == "snap") && isBool(action["send"]) && action["send"] as? Bool == true
+    }
+
+    static func mayInspectWhilePending(_ action: [String: Any]) -> Bool {
+        let kind = (action["do"] as? String ?? "").lowercased()
+        if kind == "image" { return !sendsImage(action) }
+        if kind == "tab" { return ["list", "look", "read", "switch"].contains(action["op"] as? String ?? "list") }
+        return ["images", "verify", "read", "look", "wait", "extract", "recall", "ask", "show", "point", "mark",
+                "scroll", "assert", "review", "think", "plan", "capabilities"].contains(kind)
+    }
+
     private static func isBool(_ value: Any?) -> Bool {
         guard let n = value as? NSNumber else { return false }
         return CFGetTypeID(n) == CFBooleanGetTypeID()
@@ -100,6 +119,23 @@ enum ActionContract {
     private static func isNumber(_ value: Any?) -> Bool {
         guard let n = value as? NSNumber else { return false }
         return CFGetTypeID(n) != CFBooleanGetTypeID() && n.doubleValue.isFinite
+    }
+
+    static func browserTypeProblem(_ action: [String: Any], observedLabel: String?, requireLabel: Bool) -> String? {
+        guard requireLabel || action["label"] != nil else { return nil }
+        guard let id = action["id"] as? String, let observedLabel else {
+            return "Web typing needs the intended field's current w-id and label. Inspect the owned page for both."
+        }
+        guard let label = action["label"] as? String else {
+            return "Web typing needs the intended field's label as well as its w-id. Compare the requested field to the current listing."
+        }
+        func normalized(_ text: String) -> String {
+            text.split(whereSeparator: \.isWhitespace).joined(separator: " ").lowercased()
+        }
+        guard normalized(label) == normalized(observedLabel) else {
+            return "\(id) is labeled \(observedLabel.debugDescription), but the intended label was \(label.debugDescription). Look again for the intended field."
+        }
+        return nil
     }
 
     /// nil when the action is well formed; otherwise why it was refused before any input.
@@ -123,6 +159,8 @@ enum ActionContract {
             }
         }
         switch kind {
+        case "image", "snap":
+            if action["send"] != nil, !isBool(action["send"]) { return "\(kind) send must be true or false" }
         case "scroll":
             if action["dir"] != nil, action["direction"] != nil { return "scroll takes dir or direction, not both" }
             guard action["dir"] != nil || action["direction"] != nil else { return "scroll needs dir: up, down, left or right" }
@@ -131,6 +169,13 @@ enum ActionContract {
             if action["on"] != nil, !isBool(action["on"]) { return "window on must be true or false" }
             if action["on"] != nil, (action["op"] as? String)?.lowercased() != "fullscreen" { return "window on only applies to op fullscreen" }
         case "type":
+            if let rawLabel = action["label"] {
+                guard let label = rawLabel as? String, label.utf8.count <= 400,
+                      let id = action["id"] as? String, id.lowercased().hasPrefix("w"),
+                      let index = Int(id.dropFirst()), index >= 0 else {
+                    return "type label requires a browser w-id and a string of at most 400 bytes"
+                }
+            }
             if action["submit"] != nil, !isBool(action["submit"]) { return "type submit must be true or false" }
             if let mode = action["mode"] {
                 guard let name = (mode as? String)?.lowercased(), TextEditMode(rawValue: name) != nil else { return "type mode must be replace, insert or append" }
@@ -263,6 +308,11 @@ struct ActionExpectation: Equatable {
     enum Kind: String { case text, url, value }
     let kind: Kind
     let value: String
+
+    func matchesAppearanceWait(_ action: [String: Any]) -> Bool {
+        kind == .text && action["for"] as? String == value
+            && action["gone"] as? Bool != true && action["condition"] == nil
+    }
 
     /// nil for a well-formed (or absent) expectation; otherwise why it is refused.
     static func problem(_ raw: Any?) -> String? {

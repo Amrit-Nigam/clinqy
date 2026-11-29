@@ -152,49 +152,60 @@ final class Hand {
 
     /// Clicks a screen point, with the buddy travelling there first. Given the target `pid` (and the `window` as
     /// scanned), first checks the window is unchanged and the point still shows that app, so a moved window or a
-    /// popup that slid in isn't clicked by mistake. Returns why it didn't click (re-scan and retry), or nil.
+    /// popup that slid in isn't clicked by mistake. Returns any delivery problem for legacy callers.
     @discardableResult
     func click(at point: CGPoint, pid: pid_t? = nil, window: WindowSnapshot? = nil, mode: ClickMode = .real) async -> String? {
+        await clickDelivery(at: point, pid: pid, window: window, mode: mode).reason
+    }
+
+    func clickDelivery(at point: CGPoint, pid: pid_t? = nil, window: WindowSnapshot? = nil,
+                       mode: ClickMode = .real) async -> NativePointerDelivery {
         let mode = Background.active ? .background : mode
         if let window {
-            guard pid == window.pid, window.frame.contains(point) else { return refuse("the point is outside the observed target window; look again") }
-            if let why = window.staleness(includeContent: true) { return refuse(why) }
+            guard pid == window.pid, window.frame.contains(point) else { return .refused(refuse("the point is outside the observed target window; look again")) }
+            if let why = window.staleness(includeContent: true) { return .refused(refuse(why)) }
         }
-        if let pid, let why = hitCheck(point, pid: pid, window: window?.element) { return refuse(why) }
+        if let pid, let why = hitCheck(point, pid: pid, window: window?.element) { return .refused(refuse(why)) }
         await buddy.travel(to: point)
-        guard !Task.isCancelled else { return "Stopped" }
+        guard !Task.isCancelled else { return .refused("Stopped") }
         if Efficiency.humanMotion { try? await Task.sleep(for: .milliseconds(80)) }
-        guard !Task.isCancelled else { return "Stopped" }
+        guard !Task.isCancelled else { return .refused("Stopped") }
         // Cursor animation is asynchronous: verify again immediately before input delivery.
-        if let why = window?.staleness(includeContent: true) { return refuse(why) }
-        if let pid, let why = hitCheck(point, pid: pid, window: window?.element) { return refuse(why) }
+        if let why = window?.staleness(includeContent: true) { return .refused(refuse(why)) }
+        if let pid, let why = hitCheck(point, pid: pid, window: window?.element) { return .refused(refuse(why)) }
         buddy.click()
         switch mode {
         case .real:
             realClick(at: point)
         case .pid:
-            guard let pid else { return refuse("a click sent to an app needs its pid") }
+            guard let pid else { return .refused(refuse("a click sent to an app needs its pid")) }
             Self.postClick(at: point, pid: pid)
         case .background:
-            guard let pid else { return refuse("a background click needs the app's pid") }
-            if !Background.active, !SkyLight.isEnabled { return refuse("background clicks are off (BACKGROUND_CLICKS=1 enables them)") }
-            return backgroundClick(at: point, pid: pid, window: window)
+            guard let pid else { return .refused(refuse("a background click needs the app's pid")) }
+            if !Background.active, !SkyLight.isEnabled { return .refused(refuse("background clicks are off (BACKGROUND_CLICKS=1 enables them)")) }
+            return backgroundClickDelivery(at: point, pid: pid, window: window)
         }
-        return nil
+        return .sent
     }
 
-    /// A click on `pid`'s window at `point` that leaves the pointer and the front app alone: SkyLight where this macOS
-    /// has it (Chromium and Electron windows take nothing else), else posted to the app.
+    /// A click on the app's exact window without changing the user's pointer or front app.
     private func backgroundClick(at point: CGPoint, pid: pid_t, window: WindowSnapshot?, button: SkyLight.Button = .left, count: Int = 1) -> String? {
-        guard SkyLight.isAvailable else { return refuse("background pointer input is unavailable on this macOS; use a semantic control or foreground handoff") }
+        backgroundClickDelivery(at: point, pid: pid, window: window, button: button, count: count).reason
+    }
+
+    private func backgroundClickDelivery(at point: CGPoint, pid: pid_t, window: WindowSnapshot?,
+                                         button: SkyLight.Button = .left, count: Int = 1) -> NativePointerDelivery {
+        guard SkyLight.isAvailable else { return .refused(refuse("background pointer input is unavailable on this macOS; use a semantic control or foreground handoff")) }
         guard let window, window.pid == pid, window.frame.contains(point) else {
-            return refuse("background input needs the exact observed window; observe again")
+            return .refused(refuse("background input needs the exact observed window; observe again"))
         }
-        // Callers checked staleness immediately before; SkyLight.click re-captures the exact window and checks
+        // Callers checked staleness immediately before; SkyLight re-captures the exact window and checks
         // it again right before delivery, so no extra content fingerprint pass happens here.
         // Never substitute another window or a helper process merely because it occupies the same coordinates.
-        if let why = SkyLight.click(at: point, pid: pid, window: window.windowID, frame: window.frame, button: button, count: count) { return refuse(why) }
-        return nil
+        let delivery = SkyLight.clickDelivery(at: point, pid: pid, window: window.windowID, frame: window.frame,
+                                              button: button, count: count)
+        if let why = delivery.reason { _ = refuse(why) }
+        return delivery
     }
 
     /// Click options a SkyLight background click can honour exactly: left or right, one or two clicks,

@@ -58,10 +58,14 @@ enum ControlProtocol {
     }
     static func validate(_ action: [String: Any]) -> String? {
         guard let kind = action["do"] as? String, actions.contains(kind) else { return "Unsupported direct action" }
-        let allowed: Set<String> = ["do", "id", "to_id", "x", "y", "to_x", "to_y", "seconds", "text", "keys",
+        let allowed: Set<String> = ["do", "id", "to_id", "x", "y", "to_x", "to_y", "seconds", "text", "keys", "label",
             "name", "url", "path", "contains", "value", "for", "submit", "gone", "dir",
             "button", "count", "modifiers", "duration_ms", "unit", "amount", "direction"]
         guard Set(action.keys).isSubset(of: allowed) else { return "Unknown action argument" }
+        if action["label"] != nil {
+            guard kind == "type" else { return "A browser field label applies only to type" }
+            if let why = ActionContract.validate(action) { return why }
+        }
         if kind != "click", !Set(action.keys).isDisjoint(with: ["button", "count", "modifiers", "duration_ms"]) { return "Click options apply only to click" }
         if kind != "scroll", !Set(action.keys).isDisjoint(with: ["unit", "amount", "direction"]) { return "Scroll options apply only to scroll" }
         if kind == "click", case .failure(let error) = ClickOptions.parse(action) { return error.message }

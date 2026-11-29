@@ -426,8 +426,7 @@ struct DashboardContentView: View {
                 Toggle(isOn: $backgroundMode) {
                     VStack(alignment: .leading, spacing: 3) {
                         Text("Work in the background").font(.system(size: 15, weight: .semibold))
-                        Text("Web tasks run in Clinqy’s own browser tabs while you keep browsing. File and supported service tasks run directly; native app work asks before switching to foreground. "
-                             + "Either way, a request can choose: say or type “in the background” or “not in the background”.")
+                        Text("Choose an open app from Background app in the command bar to work in its existing window. Other tasks follow this setting, or a mode you name in the request.")
                             .font(.system(size: 11)).foregroundStyle(muted)
                     }
                 }
@@ -444,11 +443,11 @@ struct DashboardContentView: View {
                 .toggleStyle(.switch)
             }
             card {
-                Picker("Web browser mode", selection: $backgroundWebMode) {
+                Picker("Browser for general web tasks", selection: $backgroundWebMode) {
                     Text("Signed-in browser tabs").tag("extension")
                     Text("Separate headless Chrome").tag("headless")
                 }
-                Text("Signed-in browser tabs use the Clinqy extension in your connected browser profile. Tabs stay inactive and reuse website sessions, with a Clinqy group where supported. Other tabs stay yours. Password prompts and security dialogs may need your input. Changes apply to the next task.")
+                Text("Signed-in browser tabs reuse website sessions through the Clinqy extension. General web tasks open an inactive task tab. Choose an open browser in the command bar for work in an existing window. Password prompts and security dialogs may need your input.")
                     .font(.system(size: 11)).foregroundStyle(muted)
                 Text("Headless Chrome sign-in").font(.system(size: 14, weight: .semibold))
                 Text("The optional headless mode uses a separate Chrome profile. Sign in here once, then finish sign-in before running headless tasks.")

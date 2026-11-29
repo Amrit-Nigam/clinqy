@@ -25,6 +25,53 @@ enum Safety {
     static func isSecureField(_ element: AXUIElement) -> Bool { false }
 }
 
+@MainActor private final class FixtureLabeledField: NSTextField {
+    weak var caption: NSTextField?
+    override func accessibilityTitleUIElement() -> Any? {
+        caption.flatMap { NSAccessibility.unignoredDescendant(of: $0) }
+    }
+}
+
+@MainActor private final class FixtureLabelCell: NSTextFieldCell {
+    weak var caption: NSTextField?
+    override func accessibilityTitleUIElement() -> Any? {
+        caption.flatMap { NSAccessibility.unignoredDescendant(of: $0) }
+    }
+}
+
+@MainActor private final class FixtureCaption: NSTextField {
+    weak var field: NSTextField?
+    override func accessibilityServesAsTitleForUIElements() -> [Any]? {
+        field.flatMap { NSAccessibility.unignoredDescendant(of: $0) }.map { [$0] }
+    }
+}
+
+@MainActor private final class FixturePointerView: NSView {
+    static let patch = CGRect(x: 262, y: 34, width: 40, height: 32)
+    private var downs = 0
+    private var ups = 0
+    var onChange: (String) -> Void = { _ in }
+
+    static func receipt(downs: Int, ups: Int) -> String { "Raw pointer receipt: \(downs) down, \(ups) up." }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.systemPurple.setFill()
+        NSBezierPath(rect: bounds).fill()
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) {
+        guard bounds.contains(convert(event.locationInWindow, from: nil)) else { return }
+        downs += 1
+        onChange(Self.receipt(downs: downs, ups: ups))
+    }
+    override func mouseUp(with event: NSEvent) {
+        guard bounds.contains(convert(event.locationInWindow, from: nil)) else { return }
+        ups += 1
+        onChange(Self.receipt(downs: downs, ups: ups))
+    }
+}
+
 @MainActor private final class Fixture: NSObject {
     var windows: [NSWindow] = []
     var presses = 0
@@ -40,13 +87,34 @@ enum Safety {
             button.frame = CGRect(x: 30, y: 30, width: 220, height: 40)
             window.contentView?.addSubview(button)
             for column in 0..<2 {
-                let field = NSTextField(string: "fixture field \(column)")
+                let value = "fixture field \(column)"
+                let field = FixtureLabeledField(string: value)
                 field.frame = CGRect(x: 20 + column * 150, y: 90, width: 130, height: 24)
                 window.contentView?.addSubview(field)
+                if column == 0 {
+                    let caption = FixtureCaption(labelWithString: "Fixture contact name")
+                    caption.frame = CGRect(x: 20, y: 67, width: 140, height: 18)
+                    window.contentView?.addSubview(caption)
+                    // AppKit exposes the cell cross-process. Link to the caption's exposed AX object.
+                    let cell = FixtureLabelCell(textCell: value)
+                    cell.caption = caption
+                    field.cell = cell
+                    field.isEditable = true
+                    field.isSelectable = true
+                    field.caption = caption
+                    caption.field = field
+                }
             }
             let coverButton = NSButton(title: "Cover fixture", target: self, action: #selector(coverSmall(_:)))
             coverButton.frame = CGRect(x: 20, y: 125, width: 150, height: 24)
             window.contentView?.addSubview(coverButton)
+            let receipt = NSTextField(labelWithString: FixturePointerView.receipt(downs: 0, ups: 0))
+            receipt.frame = CGRect(x: 30, y: 4, width: 265, height: 20)
+            let pointer = FixturePointerView(frame: FixturePointerView.patch)
+            pointer.setAccessibilityElement(false)
+            pointer.onChange = { [weak receipt] in receipt?.stringValue = $0 }
+            window.contentView?.addSubview(receipt)
+            window.contentView?.addSubview(pointer)
             window.orderBack(nil)
             windows.append(window)
         }
@@ -122,6 +190,8 @@ enum Safety {
         let (_, refreshedControls) = try readyWindow(small.windowID)
         let fields = refreshedControls.filter { $0.role == "AXTextField" }.sorted { $0.frame.minX < $1.frame.minX }
         try check(fields.count == 2, "fixture exposes two independent text fields")
+        try check(fields[0].label == "Fixture contact name" && fields[0].value == "fixture field 0",
+                  "the associated caption names a populated field separately from its value")
         try check(AXEngine.focus(fields[0].element), "focus delivered to exact disposable field")
         RunLoop.current.run(until: Date().addingTimeInterval(0.15))
         try check(AXEngine.focusedWithin(fields[0].element, in: app), "exact requested focused field is accepted")
@@ -130,6 +200,10 @@ enum Safety {
         let setResult = AXUIElementSetAttributeValue(fields[0].element, kAXValueAttribute as CFString, "semantic background value" as CFString)
         let readValue: String = AXEngine.attribute(fields[0].element, kAXValueAttribute) ?? ""
         try check(setResult == .success && readValue == "semantic background value", "AX value set verified in exact fixture field")
+        let (_, editedControls) = try readyWindow(small.windowID)
+        let edited = editedControls.first { CFEqual($0.element, fields[0].element) }
+        try check(edited?.label == "Fixture contact name" && edited?.value == readValue && edited?.ref == fields[0].ref,
+                  "editing the field preserves its caption and reference")
         let otherValue: String = AXEngine.attribute(fields[1].element, kAXValueAttribute) ?? ""
         try check(otherValue == "fixture field 1", "AX value set leaves sibling field unchanged")
         let keyFront = NSWorkspace.shared.frontmostApplication?.processIdentifier
@@ -173,6 +247,26 @@ enum Safety {
             try check(set == .success && (AXEngine.attribute(coveredField.element, kAXValueAttribute) as String?) == "covered value", "covered semantic value verified")
             try check(coveredWindow.windowID == small.windowID, "covered semantic target retains exact window identity")
             print("MEASURED: covered AX actions foreground unchanged: \(NSWorkspace.shared.frontmostApplication?.processIdentifier == frontBefore), pointer unchanged: \(CGEvent(source: nil)?.location == pointerBefore)")
+            if SkyLight.isAvailable {
+                let (pointerWindow, targetBefore) = try readyWindow(small.windowID)
+                let (_, siblingBefore) = try readyWindow(large.windowID)
+                let noEvents = FixturePointerView.receipt(downs: 0, ups: 0)
+                try check([targetBefore, siblingBefore].allSatisfy { $0.contains { $0.label.contains(noEvents) } },
+                          "both exact fixture windows start with zero raw pointer events")
+                let patch = FixturePointerView.patch
+                let point = CGPoint(x: pointerWindow.frame.minX + patch.midX, y: pointerWindow.frame.maxY - patch.midY)
+                let result = SkyLight.click(at: point, pid: app.processIdentifier, window: pointerWindow.windowID, frame: pointerWindow.frame)
+                try check(result == nil, "covered raw pointer dispatch: \(result ?? "delivered")")
+                // Wait for a potential second delivery before reading back either window.
+                RunLoop.current.run(until: Date().addingTimeInterval(0.6))
+                let (_, targetAfter) = try readyWindow(small.windowID)
+                let (_, siblingAfter) = try readyWindow(large.windowID)
+                let oneClick = FixturePointerView.receipt(downs: 1, ups: 1)
+                try check(targetAfter.contains { $0.label.contains(oneClick) }, "one raw down/up pair reaches the covered target")
+                try check(siblingAfter.contains { $0.label.contains(noEvents) }, "the covering sibling received no raw events")
+            } else {
+                print("SKIP: window-targeted pointer symbols unavailable; covered AX checks ran")
+            }
         }
         if covered, CGPreflightScreenCaptureAccess() {
             let inventory = CaptureProbe()

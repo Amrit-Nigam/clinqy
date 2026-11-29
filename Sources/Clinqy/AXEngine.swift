@@ -423,12 +423,21 @@ enum AXEngine {
         for s in [title, desc, help, placeholder] {
             if let s, !s.isEmpty, !parts.contains(s) { parts.append(s) }
         }
-        if parts.isEmpty, let v = value, !v.isEmpty {
-            parts.append(String(v.prefix(80)))
-        }
-        if parts.isEmpty, let titleEl: AXUIElement = attr(element, kAXTitleUIElementAttribute),
-           let t: String = attr(titleEl, kAXValueAttribute) ?? attr(titleEl, kAXTitleAttribute) {
-            parts.append(t)
+        if parts.isEmpty {
+            let input = isInput(role)
+            let fallback = AXLabelFallback.name(isInput: input, value: value) {
+                guard let titleEl: AXUIElement = attr(element, kAXTitleUIElementAttribute) else { return nil }
+                if !input { return attr(titleEl, kAXValueAttribute) ?? attr(titleEl, kAXTitleAttribute) }
+                // Follow the declared caption only inside the field's process. Never use another input's value as its label.
+                var fieldPID: pid_t = 0
+                var titlePID: pid_t = 0
+                guard !CFEqual(element, titleEl),
+                      AXUIElementGetPid(element, &fieldPID) == .success,
+                      AXUIElementGetPid(titleEl, &titlePID) == .success, fieldPID == titlePID else { return nil }
+                let label = attrs(titleEl, [kAXRoleAttribute, kAXTitleAttribute, kAXValueAttribute])
+                return AXLabelFallback.relatedTitle(role: label[0] as? String, title: label[1] as? String, value: label[2] as? String)
+            }
+            if let fallback { parts.append(fallback) }
         }
         // Rows and cells often keep their text in a child static text.
         if parts.isEmpty, role == "AXCell" || role == "AXRow" {

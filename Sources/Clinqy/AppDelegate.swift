@@ -81,8 +81,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self else { return false }
             if test { self.queuedTestRequests.append((request, provider, receipt)); return true }
             var stripped = request
-            _ = Background.choice(&stripped)
-            guard let id = TaskStore.shared.enqueue(stripped, source: .mac, background: true) else { return false }
+            let mode = ExecutionMode.parse(&stripped)
+            guard let id = TaskStore.shared.enqueue(stripped, source: .mac, background: true, foregroundForbidden: mode.foregroundForbidden) else { return false }
             self.queuedNativeTargets[id] = RequestTarget(background: true, receipt: receipt, provider: provider)
             return true
         }
@@ -200,6 +200,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if item.source == .telegram { Telegram.shared.startQueued(id, reviewed: true) }
             else if self.isScheduledTask(item) { self.startScheduledTask(id, reviewed: true) }
             else if TaskStore.shared.start(id, explicitlyReviewed: true) {
+                if item.background, BackgroundRouting.existingApplication(in: item.request) != nil {
+                    self.agent.targetApp = nil
+                    self.agent.selectedText = nil
+                    self.agent.copied = nil
+                    self.agent.annotation = nil
+                    self.agent.continuation = nil
+                }
                 self.agent.selectedFiles = item.files.map { URL(fileURLWithPath: $0) }
                 self.agent.submit(item.request, background: item.background, taskID: id)
             }
@@ -319,7 +326,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self?.notificationsMenuItem?.state = NotificationPolicy.enabled ? .on : .off
             }
         }
-        background.toolTip = "Web tasks use Clinqy’s own signed-in browser tabs (or optional headless Chrome). File and supported service tasks run directly; native app tasks ask for foreground access."
+        background.toolTip = "Choose an open app in the command bar to work in its existing window. General web tasks use the browser setting in Dashboard."
         let notes = menu.addItem(withTitle: "Notifications", action: #selector(toggleNotifications(_:)), keyEquivalent: "")
         notes.state = NotificationPolicy.enabled ? .on : .off
         notes.toolTip = "Banners when a background task finishes or needs you. Off: questions stay answerable in Clinqy and Telegram."
@@ -353,6 +360,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.checkPermissions() }
         }
 
+        #if DEBUG
+        if CommandLine.arguments.contains("--ui-testing") {
+            DispatchQueue.main.async { [weak self] in self?.togglePanel() }
+            return
+        }
+        #endif
         if OnboardingWindow.isDone, !CommandLine.arguments.contains("--background-launch") {
             DispatchQueue.main.async { [weak self] in self?.showDashboard() }
         }
@@ -560,20 +573,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func enqueueNewRequest(_ raw: String) -> Bool {
         var request = raw
-        let explicit = Background.choice(&request)
-        let background = explicit != false && (explicit == true || BrowserTaskRouting.isBrowserTask(request))
+        let mode = ExecutionMode.parse(&request)
+        let explicit = mode.background
+        let background = explicit ?? (Background.always || BrowserTaskRouting.isBrowserTask(request))
+        let existingApp = explicit != false && BackgroundRouting.existingApplication(in: request) != nil
+        // The composer captures Finder selections and text from the foreground app before its target menu opens.
+        // An explicitly selected app uses only the task text and any attachments named in it.
+        var target = existingApp ? RequestTarget() : newRequestTarget
         // A background request that is an app task ("in the background: in TextEdit, …") runs on this agent's
         // native lane, queued behind the current run if needed; only browser tasks become isolated jobs.
         if background, BackgroundRouting.lane(for: request) == .mainAgent {
             if agent.isRunning {
-                guard let id = TaskStore.shared.enqueue(request, files: newRequestTarget.files, source: .mac, background: true) else { return false }
-                var target = newRequestTarget; target.background = true
+                guard let id = TaskStore.shared.enqueue(request, files: target.files, source: .mac, background: true,
+                    foregroundForbidden: mode.foregroundForbidden || existingApp) else { return false }
+                target.background = true
                 queuedNativeTargets[id] = target
                 return true
             }
             agent.targetApp = nil
-            agent.selectedFiles = newRequestTarget.files
-            agent.selectedText = newRequestTarget.selection
+            agent.selectedFiles = target.files
+            agent.selectedText = target.selection
+            if existingApp { agent.copied = nil; agent.annotation = nil }
             agent.continuation = nil
             agent.submit(raw, background: true)
             return true
@@ -584,13 +604,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     ?? BrowserJobs.shared.running.compactMap(\.browser).first) != nil
         }
         if agent.isRunning {
-            guard let id = TaskStore.shared.enqueue(request, files: newRequestTarget.files, source: .mac, background: false) else { return false }
-            queuedNativeTargets[id] = newRequestTarget
+            guard let id = TaskStore.shared.enqueue(request, files: target.files, source: .mac, background: false) else { return false }
+            queuedNativeTargets[id] = target
             return true
         }
-        agent.targetApp = newRequestTarget.app
-        agent.selectedFiles = newRequestTarget.files
-        agent.selectedText = newRequestTarget.selection
+        agent.targetApp = target.app
+        agent.selectedFiles = target.files
+        agent.selectedText = target.selection
+        if existingApp { agent.copied = nil; agent.annotation = nil }
         agent.continuation = nil
         agent.submit(raw, background: false)
         return true

@@ -235,6 +235,8 @@ final class AgySession: @unchecked Sendable {
     /// Sends one user turn (text plus an optional JPEG) and returns the reply text. `partial` sees the reply text so
     /// far each time it grows (on a background thread). The HTTP and one-shot CLI providers don't stream, so it isn't
     /// called for them.
+    var effectiveTransport: String { api?.effectiveTransport ?? "stream-json" }
+
     var visionDelivery: VisionPolicy.Delivery { api == nil && isAgy ? .fileReference : .embedded }
 
     func send(_ text: String, image: String? = nil, partial: (@Sendable (String) -> Void)? = nil) async throws -> String {

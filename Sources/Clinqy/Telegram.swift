@@ -43,6 +43,7 @@ final class Telegram {
         /// The earlier request a short follow-up ("submit it") continues: it is routed (browser job or main agent)
         /// as that task was, not on its own two words.
         var continues: String? = nil
+        var foregroundForbidden = false
         var prompt: String {
             let text = text + (context.map { "\n\nPrevious Telegram task (context for this follow-up):\n" + $0 } ?? "")
             guard !files.isEmpty else { return text }
@@ -580,7 +581,8 @@ final class Telegram {
         if forceNew { request.text = String(request.text.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines) }
         guard !request.text.isEmpty else { return send("Use /new followed by the new task.") }
         var modeText = request.text
-        let explicitMode = Background.choice(&modeText)
+        let mode = ExecutionMode.parse(&modeText)
+        let explicitMode = mode.background
         // An explicit new task/mode or new URL never becomes a pending form answer.
         let newModeRequest = explicitMode != nil && !modeText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let newBrowserRequest = BrowserTaskRouting.isBrowserTask(request.text) && request.text.range(of: #"https?://"#, options: .regularExpression) != nil
@@ -644,6 +646,7 @@ final class Telegram {
             react(source, "👀") // Acknowledged without another message; the card shows progress.
             return
         case .newTask(let followUp):
+            request.foregroundForbidden = mode.foregroundForbidden
             if let earlier = followUp.flatMap({ runs[$0] }), let summary = earlier.summary {
                 request.context = "Task: " + earlier.request.text + "\n" + summary
                 for file in earlier.outputFiles where !request.files.contains(file) { request.files.append(file) }
@@ -663,7 +666,7 @@ final class Telegram {
                     request.continues = prior.request
                     for file in runs[earlierID]?.outputFiles ?? [] where !request.files.contains(file) { request.files.append(file) }
                     // Telegram tasks without a stated mode run in the background (the user isn't at the screen).
-                    let background = FollowUpRouting.background(reference, default: explicitMode ?? true)
+                    let background = request.foregroundForbidden || FollowUpRouting.background(reference, default: explicitMode ?? true)
                     Agent.writeLog("telegram follow-up: continues #\(record.shortID)\(reference.rerun ? " (re-run)" : "") · \(background ? "background" : "foreground")")
                     return begin(request, background: background)
                 }
@@ -710,7 +713,7 @@ final class Telegram {
         return String(value.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression).prefix(140))
     }
     private func begin(_ request: Request, background: Bool, savedID: UUID? = nil, reviewed: Bool = false) {
-        guard let id = savedID ?? store.enqueue(request.prompt, files: request.files, source: .telegram, background: background, conversationID: chatID) else {
+        guard let id = savedID ?? store.enqueue(request.prompt, files: request.files, source: .telegram, background: background, conversationID: chatID, foregroundForbidden: request.foregroundForbidden) else {
             return send(store.storageError ?? "Couldn't save this task. Nothing started.")
         }
         if let item = store.record(id), item.requiresReview && !reviewed { return send("Private values were removed. Review this task in /runs before starting.") }
@@ -785,7 +788,7 @@ final class Telegram {
         run.reran = true
         let files = run.request.files.filter { FileManager.default.fileExists(atPath: $0.path) }
         let background = store.record(run.id)?.background ?? run.background
-        begin(Request(text: run.request.text, files: files), background: background)
+        begin(Request(text: run.request.text, files: files, foregroundForbidden: store.record(run.id)?.foregroundForbidden == true), background: background)
         updateCard(run)
     }
     private func drain(reviewedID: UUID? = nil) {
@@ -1448,23 +1451,30 @@ final class Telegram {
 
     /// Only an explicit image-output request can authorize media output. An uncertain upload is never replayed.
     func deliverImage(_ asset: ImageAsset, caption: String, from worker: Agent) async -> Bool {
-        guard let run = run(for: worker), !run.ended, worker.question?.sensitive != true else { return false }
+        await deliverImageOutcome(asset, caption: caption, from: worker).isConfirmed
+    }
+
+    func deliverImageOutcome(_ asset: ImageAsset, caption: String, from worker: Agent) async -> ActionOutcome {
+        guard let run = run(for: worker), !run.ended, worker.question?.sensitive != true,
+              chatID != nil, !asset.jpeg.isEmpty, asset.jpeg.count < Self.photoLimit else { return .refused }
         let root = rootRun(run)
-        guard ImageRequest.wantsOutput(root.request.text) else { return false }
-        if run.deliveredImages.contains(asset.key) { return true }
+        guard ImageRequest.wantsOutput(root.request.text) else { return .refused }
+        if run.deliveredImages.contains(asset.key) { return .confirmed }
         let limit = worker.imageOutputRequirement ?? ImageRequest.count(root.request.text)
-        guard run.deliveredImages.count < max(1, limit), !run.attemptedImages.contains(asset.key) else { return false }
+        guard run.deliveredImages.count < max(1, limit) else { return .refused }
+        guard !run.attemptedImages.contains(asset.key) else { return .uncertain }
         run.attemptedImages.insert(asset.key)
         let previous = sending
         let upload = Task { @MainActor [weak self] in
             await previous?.value
-            guard let self, !run.ended, worker.taskRecordID == run.id else { return false }
-            return await self.uploadPhoto(asset.jpeg, caption: caption + " · #" + root.shortID)
+            guard let self, !run.ended, worker.taskRecordID == run.id else { return ActionOutcome.refused }
+            return await self.uploadPhoto(asset.jpeg, caption: caption + " · #" + root.shortID) ? .confirmed : .uncertain
         }
         sending = Task { _ = await upload.value }
-        let delivered = await upload.value
-        if delivered { run.deliveredImages.insert(asset.key); updateCard(root) }
-        return delivered
+        let outcome = await upload.value
+        if outcome.isConfirmed { run.deliveredImages.insert(asset.key); updateCard(root) }
+        else if outcome == .refused { run.attemptedImages.remove(asset.key) }
+        return outcome
     }
     private func sendPhoto(_ image: Data, caption: String, silent: Bool = false) {
         enqueue { [weak self] in

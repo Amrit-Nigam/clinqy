@@ -16,6 +16,16 @@ enum Screenshot {
         var imageSize: CGSize { geometry.imageSize }
         var base64: String { data.base64EncodedString() }
         var pointScale: CGSize { geometry.pointScale }
+
+        /// Retain the original pixels through a new AX scan of their pinned window.
+        func permitsPinnedRefresh(from observed: NativeWindowObservation?, to current: NativeWindowObservation,
+                                  pinnedWindow: CGWindowID) -> Bool {
+            let sameWindow = window.windowID == pinnedWindow && current.windowID == pinnedWindow
+                && window.identity == current.identity && CFEqual(window.element, current.element)
+            return geometry.permitsPinnedRefresh(frame: current.frame, originalObservation: window.id == observed?.id,
+                                                 samePinnedWindow: sameWindow, sameContent: window.contentRevision == current.contentRevision)
+        }
+
         func screenPoint(x: Double, y: Double) -> CGPoint? {
             guard window.staleness(includeContent: true) == nil else { return nil }
             return geometry.screenPoint(x: x, y: y)

@@ -112,13 +112,39 @@ enum BackgroundPolicy {
         return CGPoint(x: px, y: py)
     }
 
-    /// A background coordinate click may use a screenshot only of the same tab, document, viewport size and scroll.
-    static func screenshotStillCurrent(shotTab: Int?, shotDocument: String?, shotViewport: CGSize, shotScrollY: Double,
-                                       pageTab: Int?, pageDocument: String?, pageViewport: CGSize, pageScrollY: Double) -> Bool {
-        guard let shotTab, shotTab == pageTab else { return false }
-        if let shotDocument, let pageDocument, shotDocument != pageDocument { return false }
-        return abs(shotViewport.width - pageViewport.width) < 1 && abs(shotViewport.height - pageViewport.height) < 1
-            && abs(shotScrollY - pageScrollY) < 1
+    struct BrowserObservation: Equatable {
+        let connection: ObjectIdentifier
+        let tab: Int
+        let document: String
+        let snapshot: String
+        let viewport: CGSize
+        let scrollY: Double
+
+        init?(connection: ObjectIdentifier, tab: Int?, document: String?, snapshot: String?, viewport: CGSize, scrollY: Double) {
+            guard let tab, let document, !document.isEmpty, let snapshot, !snapshot.isEmpty,
+                  viewport.width.isFinite, viewport.width > 0, viewport.height.isFinite, viewport.height > 0,
+                  scrollY.isFinite else { return nil }
+            self.connection = connection
+            self.tab = tab
+            self.document = document
+            self.snapshot = snapshot
+            self.viewport = viewport
+            self.scrollY = scrollY
+        }
+    }
+
+    struct BrowserScreenshot {
+        let observation: BrowserObservation
+        let image: CGSize
+    }
+
+    /// Pixels authorize at most one attempt on the original observation before any other action has run.
+    static func consumeScreenshotPoint(_ screenshot: inout BrowserScreenshot?, on observation: BrowserObservation?, actionsSinceSnapshot: Int,
+                                       x: Double, y: Double) -> CGPoint? {
+        let captured = screenshot
+        screenshot = nil
+        guard actionsSinceSnapshot == 0, let captured, captured.observation == observation else { return nil }
+        return viewportPoint(x: x, y: y, image: captured.image, viewport: captured.observation.viewport)
     }
 
     static let secondaryActionDenylist: Set<String> = ["AXPress", "AXCancel", "AXRaise"]

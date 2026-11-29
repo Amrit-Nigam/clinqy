@@ -2,7 +2,19 @@ import Foundation
 
 /// User-authored execution mode, parsed independently of app state or appended file/context data.
 enum ExecutionMode {
-    static func choice(_ request: inout String) -> Bool? {
+    struct Selection {
+        var background: Bool?
+        var foregroundForbidden = false
+    }
+
+    static func choice(_ request: inout String) -> Bool? { parse(&request).background }
+
+    /// A request scoped to a user's existing browser must use its own profile for this run.
+    static func usesBrowserExtension(extensionPreferred: Bool, useExistingBrowserProfile: Bool) -> Bool {
+        extensionPreferred || useExistingBrowserProfile
+    }
+
+    static func parse(_ request: inout String) -> Selection {
         // Words that can sit between "not" and "background": "don't use", "not as a", "do not run this in the".
         let filler = #"(?:(?:do|run|use|using|put|keep|make|go|work|it|it's|this|that|one|is|be|in|into|as|a|an|the|on|my|please|just)\s+){0,5}"#
         let no = #"(?:don'?t|dont|do not|not|no|never|without|avoid)"#
@@ -54,11 +66,11 @@ enum ExecutionMode {
             let edge = r.lowerBound == request.startIndex || r.upperBound == request.endIndex
             request.replaceSubrange(r, with: edge ? "" : " ")
             request = tidy(request)
-            return wants
+            return Selection(background: rulesOutForeground || wants, foregroundForbidden: rulesOutForeground)
         }
-        if rulesOutForeground { return true }
-        if unquoted(#"\b(in front of me|on my screen|in the foreground|where i can see( it)?|let me (watch|see))\b"#) != nil { return false }
-        return nil
+        if rulesOutForeground { return Selection(background: true, foregroundForbidden: true) }
+        if unquoted(#"\b(in front of me|on my screen|in the foreground|where i can see( it)?|let me (watch|see))\b"#) != nil { return Selection(background: false) }
+        return Selection(background: nil)
     }
 
     /// First case-insensitive match outside quoted text (quoted text is what to type or send, never the mode).

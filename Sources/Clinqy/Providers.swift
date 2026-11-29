@@ -268,6 +268,8 @@ final class APIChat: @unchecked Sendable {
         DispatchQueue.main.async { Agent.writeLog(route.summary) }
     }
 
+    var effectiveTransport: String { lock.withLock { transport } }
+
     /// The session's effective configuration (see ModelRoute): requested vs resolved vs sent.
     var route: ModelRoute {
         let sent: String?
@@ -279,7 +281,8 @@ final class APIChat: @unchecked Sendable {
         }
         let images: String
         let tools: String
-        switch (provider, lock.withLock { transport }) {
+        let transport = effectiveTransport
+        switch (provider, transport) {
         case (.codexCLI, "app-server"):
             images = "per-turn (the thread keeps earlier turns; each screenshot is sent once)"
             tools = "none (environments empty, features/MCP/web search verified disabled)"

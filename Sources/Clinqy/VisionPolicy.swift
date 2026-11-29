@@ -23,6 +23,7 @@ struct CompletionEvidence {
     private(set) var revision = 0
     private(set) var verifiedRevision = 0
     var needsVerification: Bool { revision != verifiedRevision }
+    private(set) var hasVerification = false
     // Typed filesystem/EventKit tools already return their direct operation result; this gate covers
     // UI delivery, arbitrary scripts and generated artifacts, where delivery alone is weaker evidence.
     static let mutations: Set<String> = ["click", "right_click", "double_click", "drag", "type", "choose", "fill",
@@ -43,7 +44,7 @@ struct CompletionEvidence {
     }
     mutating func record(kind: String, outcome: ActionOutcome, op: String = "", consequential: Bool = false) {
         if Self.needsEvidence(kind: kind, outcome: outcome, op: op, consequential: consequential) { revision += 1 }
-        if kind == "verify", outcome.isConfirmed { verifiedRevision = revision }
+        if kind == "verify", outcome.isConfirmed { verifiedRevision = revision; hasVerification = true }
     }
 }
 

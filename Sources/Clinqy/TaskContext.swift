@@ -62,15 +62,51 @@ enum BackgroundRouting {
         "freeform", "journal", "passwords", "phone", "tips", "chess", "games", "image", "capture", "dictionary", "automator", "github"]
 
     static func lane(for request: String, isApp: ((String) -> Bool)? = nil) -> Lane {
-        BrowserTaskRouting.isBrowserTask(request) && namedNativeApp(in: request, isApp: isApp) == nil ? .browserJob : .mainAgent
+        if existingApplication(in: request) != nil { return .mainAgent }
+        return BrowserTaskRouting.isBrowserTask(request) && namedNativeApp(in: request, isApp: isApp) == nil ? .browserJob : .mainAgent
     }
 
-    /// The non-browser app the request names as the place to work ("in TextEdit", "on whatsapp", "using Notes",
+    private static let rehearsal = #"(?i)^\(?(dry[ -]?run|rehearse|practice run)\)?[:,\s-]+"#
+
+    /// The composer uses a bundle ID so queued requests can keep the selected app across dispatch.
+    static func existingApplicationRequest(_ task: String, bundleID: String) -> String {
+        let rehearsalPrefix = task.range(of: rehearsal, options: .regularExpression)
+        let start = rehearsalPrefix?.upperBound ?? task.startIndex
+        return "\(task[..<start])background: In the existing app [\(bundleID)]: \(task[start...])"
+    }
+
+    /// Recognize only an explicit app target. Text quoted for typing, site versions, and browser tab requests keep their own routes.
+    static func existingApplication(in request: String, isRunning: (String) -> Bool = { _ in false }) -> String? {
+        var text = request.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let range = text.range(of: rehearsal, options: .regularExpression) { text.removeSubrange(range) }
+        text = text.replacingOccurrences(of: #"(?i)^(?:(?:in the )?background(?: mode)?\s*:\s*|please\s+|while\s+I\b[^,]+,\s*)+"#,
+                                         with: "", options: .regularExpression)
+        func target(_ pattern: String) -> String? {
+            guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
+                  let result = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+                  let range = Range(result.range(at: 1), in: text) else { return nil }
+            return text[range].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }
+        if let bundleID = target(#"^in the existing app \[([a-z0-9][a-z0-9._-]{0,198})\]\s*:"#) { return bundleID }
+
+        let appName = #"([\p{L}\p{N}][\p{L}\p{N}.+&'’ _-]{0,79}?)"#
+        let lead = #"^(?:in|on|use|using|work in|work on)\s+"#
+        let existing = #"(?:my|the)\s+(?:(?:already[- ]+)?open|existing)\s+"#
+        let boundary = #"(?=\s*(?:[,.:;!?]|$)|\s+(?:to|and)\s)"#
+        if let name = target(lead + existing + appName + #"\s+(?:window|app)"# + boundary),
+           !name.hasSuffix(" web"), !name.hasSuffix(" tab") { return name }
+
+        guard let name = target(lead + appName + #"(?=\s*[,;:]|\s+to\s+)"#),
+              !browsers.contains(name), !name.hasSuffix(" web"), !name.hasSuffix(" tab"), isRunning(name) else { return nil }
+        return name
+    }
+
+    /// The non-browser app the request names as the place to work ("in TextEdit", "on whatsapp", "use Notes",
     /// "open Slack"), lowercased; nil when it names none or only a browser / a web version ("WhatsApp Web").
     static func namedNativeApp(in request: String, isApp: ((String) -> Bool)? = nil) -> String? {
         let lookup = isApp ?? installedApp
         let word = #"[\p{L}\p{N}][\p{L}\p{N}.+&'’-]*"#
-        let pattern = #"(?i)\b(?:in|on|using|via|inside|within|through|into|open|launch)\s+(?:the\s+|my\s+)?(?=("# + word + #"(?:[ \t]+"# + word + #"){0,3}))"#
+        let pattern = #"(?i)\b(?:in|on|use|using|via|inside|within|through|into|open|launch)\s+(?:the\s+|my\s+)?(?=("# + word + #"(?:[ \t]+"# + word + #"){0,3}))"#
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
         for match in regex.matches(in: request, range: NSRange(request.startIndex..., in: request)) {
             guard let r = Range(match.range(at: 1), in: request) else { continue }
@@ -167,7 +203,8 @@ enum TabAdoptionRouting {
     }
 
     private static let filler: Set<String> = ["this", "that", "the", "my", "a", "an", "current", "open", "opened", "existing", "already",
-        "tab", "tabs", "page", "pages", "window", "browser", "chrome", "in", "on", "i", "have", "is", "it", "site", "web", "webpage", "up", "got"]
+        "tab", "tabs", "page", "pages", "window", "browser", "chrome", "google", "arc", "brave", "edge", "microsoft", "safari", "firefox", "ardia",
+        "in", "on", "i", "have", "is", "it", "site", "web", "webpage", "up", "got"]
 
     /// The site named with the tab ("my open github tab", "already open gmail", a URL), lowercased; nil = "this tab".
     static func siteHint(_ text: String) -> String? {

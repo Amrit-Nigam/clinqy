@@ -14,6 +14,7 @@ enum Agent { @MainActor static func writeLog(_ text: String) {} }
 enum VisionPolicy { enum Delivery { case fileReference, embedded } }
 enum UsageStore { static func record(provider: Provider, model: String, inputTokens: Int?, outputTokens: Int?) {} }
 final class APIChat {
+    var effectiveTransport: String { "mock" }
     init(provider: Provider, system: String, model: String, effort: String?) throws { fatalError("Not an API test") }
     var isAlive: Bool { false }
     func close() {}

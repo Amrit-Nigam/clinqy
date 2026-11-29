@@ -95,7 +95,13 @@ Questions have task-specific reply buttons that expire after answering. Reply to
 
 Run `tests/telegram.sh` and `node tests/telegram-screenshot.mjs` to check conversation routing, attachment handling and screenshot targeting with mocked APIs. `tests/site/telegram-review.html` is a local-only demo form for background conversation checks; it never sends an application anywhere.
 
-## Isolated background work (Mac)
+## Background work in existing windows (Mac)
+
+In the command bar, choose a running app from **Background app** and send your request. For example, choose the open ChatGPT app and ask Clinqy to summarize the current conversation while you keep working in Ardia. You can also say “In the background: In my open ChatGPT window, summarize the current conversation.” Clinqy pins the target window and leaves your foreground app active. Keep the target window open and unminimized.
+
+For an existing browser tab, use “my open Gmail tab” or choose the running browser from **Background app**. Tab adoption uses the connected profile and keeps its sessions. If Clinqy cannot reach the requested target, it reports the blocker. You can start a separate browser task explicitly when you want a new tab.
+
+### Background web sessions
 
 Background web tasks default to **Clinqy's own inactive tabs in your signed-in browser**, controlled through the Clinqy extension. They appear in a **Clinqy** tab group where supported (Arc uses separate tabs) while you continue using other tabs, windows or apps. The task stays pinned to its browser connection and can only read or act on its own tabs. Existing website sessions are shared with that browser profile; password-manager prompts, security dialogs and expired logins may still need your input. Chrome displays its debugging indicator while the task is attached.
 
@@ -107,7 +113,7 @@ Normal foreground navigation also uses the extension when connected: one request
 
 **Separate headless Chrome** remains available in Background settings, or via `BACKGROUND_WEB_MODE=headless` in the settings file (`extension` selects signed-in tabs). This option uses its own data directory at `~/Library/Application Support/Clinqy/ChromeWorker/` and separate sign-ins. Use **Clinqy menu → Sign In to Worker Chrome…**, then **Finish Worker Chrome Sign-in** before running a headless task.
 
-Use **Show Background Work** to open the task tab, or the screenshot view in headless mode. Files, PDFs, media and supported services use direct tools. Finder reveal, native app input, clipboard shortcuts, arbitrary shell/AppleScript and conversions that open iWork require an explicit switch to foreground mode. Background browser control is not a separate macOS desktop or sandbox for native apps.
+Use **Show Background Work** to open the task view. Files, PDFs, media and supported services use direct tools. For native windows, Clinqy uses the supported Accessibility or pinned-window input path. Operations such as shared clipboard shortcuts and arbitrary AppleScript require foreground access.
 
 **Tasks & Recovery…** and Telegram **`/tasks`** read the same persisted task state: current stage, completed steps, last confirmed action and results. Requests, attachment paths and checkpoints are saved in owner-only `~/Library/Application Support/Clinqy/tasks.sqlite`. Existing `tasks.json` records are imported once; the original file is preserved. Writes update a single durable SQLite row per checkpoint; the UI holds recent tasks while older records remain searchable by ID. After a restart, active tasks become **Interrupted**, retaining any in-flight action marker. They never resume or repeat sends/submissions automatically. Check the real outcome and send fresh instructions. Restored queued requests require review: start them in the Mac panel or use **`/run <id>`** in the paired Telegram chat. Missing files and unreadable task storage prevent execution. Downloading/staged attachments and unanswered questions are not resumed; resend any message that did not receive an acceptance reply.
 
@@ -129,7 +135,7 @@ Verification first offers autonomous inspection before asking whether an outcome
 
 Native screenshots use ScreenCaptureKit with an exact window identity, paired with Accessibility elements and coordinate geometry. Screen Recording permits capture; Accessibility permits supported UI actions. Grant both to the installed Clinqy app in **System Settings → Privacy & Security**, then reopen it when macOS requests it. A permission granted to a terminal or another app does not automatically grant it to Clinqy.
 
-Capturing an occluded window does not make keyboard or pointer input independent of the foreground desktop. macOS process-targeted events do not identify a specific window, and individual applications differ in their focus behavior. Clinqy therefore keeps generic native app input behind the foreground handoff described above. Minimized or unavailable windows cannot supply trustworthy fresh visual evidence. No browser extension is needed for native Accessibility reading or window capture; the extension is needed for the default signed-in background browser route.
+A native window can be covered while Clinqy captures it and uses supported pinned-window input. Individual apps differ in the Accessibility actions and background input they accept. Minimized or unavailable windows cannot supply fresh visual evidence. Native Accessibility and capture use macOS permissions. Browser tab adoption uses the Clinqy extension.
 
 Available model adapters are Claude Code, Codex and Antigravity CLIs; Anthropic, OpenAI, Gemini and OpenRouter APIs; Ollama and an OpenAI-compatible endpoint. Image support also depends on the selected model and endpoint. Configuring an adapter does not establish that every model has passed live visual-control tests. Use `clinqy model test` to check your configured connection, then start with an observable, reversible task such as “open Calculator and calculate 12 × 7.” Use a background request such as “in Google Chrome, open example.com and report its page title” to exercise isolated browser work.
 
@@ -206,10 +212,10 @@ Click the gear on the command bar, or the tray icon → **Dashboard…**, for th
 
 ### Background tasks
 
-Say "in the background" in a request, or turn on **Background** on the bar, and Clinqy works in a hidden Chrome or Edge with its own profile while you keep your mouse, keyboard and windows. A small badge shows it's working: click it to watch, pause, steer or stop.
+Say “in the background” or choose an open app from **Background app** on the command bar. A small badge lets you watch, pause, steer, or stop the task.
 
-- Web pages, files and PDFs work hidden. Sites that need a login: sign in once under **Background → Sign in…**, because the hidden browser has its own sign-ins.
-- If a task needs a desktop app, a card in the top right says **Clinqy needs the foreground**, with **Run in foreground**, **Keep in background** and **Stop task**. It waits for you, and tells you when it switches.
+- Existing browser tabs keep their signed-in profile. Background settings also offer a separate headless Chrome profile for tasks that need one.
+- Clinqy reports unavailable selected windows and unsupported background actions. The normal foreground mode remains available when you choose to give an app the foreground.
 - Questions and form reviews come on the same card, which never takes the keyboard from you.
 
 ### Using it
@@ -416,6 +422,8 @@ agy mcp add clinqy -- /Applications/Clinqy.app/Contents/MacOS/Clinqy mcp
 
 The server hands tasks to the running app with `clinqy://` links, the same way the `clinqy` command does, and starts the app if it isn't running. It handles one task at a time. If the client cancels a call, the task is stopped in the app.
 
+For direct control, start with `clinqy_observe` and pass its session and single-use observation tokens to `clinqy_act` or `clinqy_verify`. For a browser field, send an action such as `{"do":"type","id":"w7","label":"Project name","text":"Release draft"}` using the current ID and intended label. Clinqy checks the label against the observation before typing. Use an empty label for an unnamed browser field. Clients that send only the ID still work. Re-observe after each action and finish with `clinqy_release`.
+
 ## Choosing the model
 
 By default Clinqy runs on the Claude Code CLI with your Claude login. To switch to Antigravity CLI (`agy`) with your Google login, pass `--agy` on the command line or set `PROVIDER=agy-cli` (or `USE_AGY=1`) in `~/.config/clinqy/env`. [`env.example`](env.example) has every option ready to uncomment:
@@ -439,7 +447,7 @@ PROVIDER=codex-cli
 # CODEX_TRANSPORT=app-server   (default; `exec` for the per-turn compatibility transport)
 ```
 
-This uses the installed Codex CLI's existing sign-in and one live, ephemeral conversation per Clinqy session. Each turn sends only its new input and screenshot. Clinqy's outer harness executes actions; the embedded Codex process has no execution environments, inherited MCP servers are explicitly disabled, and app/plugin, shell, browser and computer tools are disabled. The adapter checks effective restrictions before inference and refuses incompatible configurations. It was checked against Codex CLI 0.165.0 and 0.169.0. The [official app-server protocol](https://learn.chatgpt.com/docs/app-server) changes over time: with `CODEX_TRANSPORT` unset, a CLI that fails the startup checks (before any inference) falls back to `exec` for that session; set `CODEX_TRANSPORT=app-server` to get the error instead, or `exec` to always use the per-turn transport, which starts `codex exec` again every turn and is several times slower.
+This uses the installed Codex CLI's existing sign-in and one live, ephemeral conversation per Clinqy session. Each turn sends only its new input and screenshot. Clinqy's outer harness executes actions; the embedded Codex process has no execution environments, inherited MCP servers are explicitly disabled, and app/plugin, shell, browser and computer tools are disabled. The adapter checks effective restrictions before inference and refuses incompatible configurations. It was checked against Codex CLI 0.165.0, 0.169.0, and 0.172.0. The [official app-server protocol](https://learn.chatgpt.com/docs/app-server) changes over time: with `CODEX_TRANSPORT` unset, a CLI that fails the startup checks (before any inference) falls back to `exec` for that session; set `CODEX_TRANSPORT=app-server` to get the error instead, or `exec` to always use the per-turn transport, which starts `codex exec` again every turn and is several times slower.
 
 An interrupted, timed-out or disconnected app-server turn is **never replayed or automatically retried through exec**. Start a new task after checking its outcome. `zsh tests/codex-session.sh` exercises a local fake process, including blocked pipes and cancellation, without calling a model. Set `CLINQY_CODEX_PREFLIGHT=/absolute/path/to/codex` when running that test to additionally check the installed CLI's configuration and thread restrictions; this preflight creates no inference turn and changes no sign-in settings.
 
@@ -630,6 +638,6 @@ Run local workflow benchmarks with `python3 tests/benchmarks/run.py` (`--help` f
 
 ### Computer-use implementation and validation
 
-The current improvement branch adds durable action journaling, per-outcome task checklists, stronger browser ownership and cancellation, editor-scoped input, targeted scrolling/condition waits, and viewport-attached cursor feedback. Native background input is explicitly experimental and opt-in with `BACKGROUND_NATIVE=1`; supported operations remain tied to a running app and exact window, with foreground handoff for unsupported controls.
+The current improvement branch adds durable action journaling, per-outcome task checklists, stronger browser ownership and cancellation, editor-scoped input, targeted scrolling/condition waits, and viewport-attached cursor feedback. Native background input is enabled by default and can be turned off with `BACKGROUND_NATIVE=0`; supported operations remain tied to a running app and exact window, with foreground handoff for unsupported controls.
 
 The initial implementation pass deliberately deferred testing. The subsequent [build and test validation](implementation-notes/validation.md) records signed builds, automated regression checks, real Chrome checks, live workflow results and remaining acceptance limits. The [66-item coverage ledger](implementation-notes/backlog.md) distinguishes source coverage from demonstrated behavior. The [evaluation guide](tests/benchmarks/README.md) contains Chrome workflows, provider comparisons, passive interference measurements and result comparison commands. These results do not establish computer-use parity or superiority.
