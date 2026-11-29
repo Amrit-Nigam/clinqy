@@ -204,7 +204,6 @@ final class Agent: ObservableObject {
     private var adoptedTab: (id: Int, url: String, site: String)?
     private var releasedAdoptedTab: (id: Int, url: String, site: String)?
     /// No extension in the browser the user's tab is in: the run may pin that browser as a native window instead.
-    private var nativeBrowserFallback = false
     /// AlwaysAllowStore kind for "Yes, always on <site>" answers to working in an open tab.
     static let adoptTabRuleKind = "adopt_tab"
     /// The kinds of consequential action the user already said yes to in this run (a yes covers what it was asked
@@ -818,6 +817,16 @@ final class Agent: ObservableObject {
     /// `background`: where to work when the request itself says nothing (nil: the toggle decides). Telegram passes
     /// what the user's own words said, or true, since they're not at the screen.
     private(set) var taskRecordID: UUID?
+    private var existingBackgroundApplication: String?
+    private var existingBackgroundTabRequested = false
+    private var existingBackgroundOnly: Bool { existingBackgroundApplication != nil || existingBackgroundTabRequested }
+
+    private static func existingApplication(in request: String) -> String? {
+        let running = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular && !$0.isTerminated }
+        return BackgroundRouting.existingApplication(in: request, isRunning: { name in
+            ControlTargetSelection.app(named: name, among: running.map { ($0.cleanName, $0.bundleIdentifier) }) != nil
+        })
+    }
 
     func submit(_ raw: String, test: Bool = false, auto: Bool = false, model: String? = nil, provider: Provider? = nil,
                 background preferred: Bool? = nil, taskID: UUID? = nil, unattended: Bool = false, receipt: String? = nil) {
@@ -858,15 +867,14 @@ final class Agent: ObservableObject {
         }
         if let inherited { Self.writeLog("follow-up inherits: background=\(inherited.background) lane=\(inherited.lane) browser=\(inherited.browser ?? "-")") }
         let background = unattended ? true : stated ?? inherited?.background ?? (Background.always || (auto && runBackground))
-        // "Work in my open tab" without an extension in that browser runs on the main controller, whose native lane
-        // can pin the browser window; isolated browser jobs have only extension tabs.
-        let nativeAdoption = TabAdoptionRouting.requestsAdoption(request) && Self.adoptionLane(for: request) == .nativeWindow
+        let existingApplication = background ? Self.existingApplication(in: request) : nil
+        let existingTab = background && existingApplication == nil && TabAdoptionRouting.requestsAdoption(request)
         // Only browser tasks that name no native app become isolated browser jobs ("In TextEdit, …", "msg mom on
         // whatsapp" stay here, where the native lane can pin the app in the background).
         let lane = inherited?.lane ?? BackgroundRouting.lane(for: request)
         followUpBrowser = inherited?.browser
         defer { followUpBrowser = nil }
-        if !auto, !dry, !nativeAdoption, (stated ?? inherited?.background) != false, background || !test,
+        if !auto, !dry, existingApplication == nil, (stated ?? inherited?.background) != false, background || !test,
            lane == .browserJob,
            let dispatchBrowserTask, dispatchBrowserTask(raw, test, model, provider, taskID, RunReceiptRouting.dispatched(submitted: receipt)) {
             input = ""; selectedText = nil; selectedFiles = []; annotation = nil; copied = nil; continuation = nil
@@ -887,6 +895,11 @@ final class Agent: ObservableObject {
         if !auto { autoContinues = 0; modelStalls = 0 }
         if unattended {
             targetApp = nil; selectedText = nil; selectedFiles = []; annotation = nil; copied = nil; continuation = nil
+        }
+        if existingApplication != nil || existingTab {
+            // The composer may have captured these from an unrelated foreground app. The bound target provides its
+            // own context on startup. Explicit file attachments are still part of the request.
+            selectedText = nil; annotation = nil; copied = nil
         }
         if !test && !echo && !auto {
             let store = TaskStore.shared
@@ -920,7 +933,8 @@ final class Agent: ObservableObject {
             self?.modelOverride = nil
         }
         // A saved workflow that does exactly this: replay it with no model (the model only heals a broken step).
-        if !isolatedBrowserJob, !unattended, !test, !dry, let match = workflowFirst(request) {
+        if !isolatedBrowserJob, !unattended, !test, !dry, existingApplication == nil, !existingTab,
+           let match = workflowFirst(request) {
             prepare(request, test: false, background: background, foregroundForbidden: forbidsForeground)
             self.modelOverride = model
             self.providerOverride = provider
@@ -935,7 +949,8 @@ final class Agent: ObservableObject {
             return
         }
         prepare(request, test: test, dry: dry, background: background,
-                foregroundForbidden: forbidsForeground, continuingRun: auto)
+                foregroundForbidden: forbidsForeground, continuingRun: auto,
+                existingApplication: existingApplication, existingTab: existingTab)
         self.modelOverride = model
         self.providerOverride = provider
         let preparedRunID = runID
@@ -970,8 +985,11 @@ final class Agent: ObservableObject {
 
     /// Resets per-run state; shared by requests, workflow replays and QA runs.
     fileprivate func prepare(_ request: String, test: Bool, dry: Bool = false, background: Bool = false, external: Bool = false,
-                             foregroundForbidden: Bool = false, continuingRun: Bool = false) {
+                             foregroundForbidden: Bool = false, continuingRun: Bool = false,
+                             existingApplication: String? = nil, existingTab: Bool = false) {
         self.foregroundForbidden = foregroundForbidden || TaskStore.shared.record(taskRecordID)?.foregroundForbidden == true
+        existingBackgroundApplication = existingApplication
+        existingBackgroundTabRequested = existingTab
         if !continuingRun { requiredActionFailures = RequiredActionFailures() }
         if let powerLease { TaskPowerAssertions.shared.end(powerLease) }
         powerLease = TaskPowerAssertions.shared.begin(preventDisplaySleep: !background)
@@ -1035,7 +1053,6 @@ final class Agent: ObservableObject {
         ownedTab = nil
         adoptedTab = nil
         releasedAdoptedTab = nil
-        nativeBrowserFallback = false
         confirmedKinds = []; finishStatus = nil
         planApproved = false
         planDecision = .pending; planNavigations = 0
@@ -1054,7 +1071,7 @@ final class Agent: ObservableObject {
         openedLast = false
         runBackground = background
         BrowserBridge.shared.beginActivityRun()
-        Background.begin(background)
+        Background.begin(background, useExistingBrowserProfile: existingBackgroundOnly)
         buddy.quiet = background
         // Off to work somewhere else: the buddy leaves for the screen's edge until it's done or needs the user.
         if background {
@@ -1089,6 +1106,9 @@ final class Agent: ObservableObject {
 
     fileprivate func run(_ request: String) async {
         guard !Task.isCancelled, isRunning else { return }
+        if runDry, existingBackgroundOnly {
+            return finish(ok: false, "Dry run does not attach to an existing background window or tab. Nothing was opened.")
+        }
         guard runBackground || AXEngine.isTrusted else {
             return finish(ok: false, "Turn on Accessibility for Clinqy in System Settings → Privacy & Security.")
         }
@@ -1110,18 +1130,30 @@ final class Agent: ObservableObject {
         }
 
         var app = runBackground ? nil : targetApp ?? NSWorkspace.shared.frontmostApplication
+        if runBackground, !runDry, existingBackgroundOnly {
+            let problem: String?
+            if let name = existingBackgroundApplication {
+                problem = await bindExistingBackgroundApplication(name)
+            } else {
+                problem = await adoptOpenTab()
+            }
+            guard !Task.isCancelled, isRunning else { return }
+            if let problem { return finish(ok: false, problem) }
+            app = Background.app
+        }
         // Capture once and check known routes before allocating model sessions or building their prompts.
         // The archive query runs off the main thread alongside the first observation.
         let startupTime = ProcessInfo.processInfo.systemUptime
         let memoryStart = Date()
-        async let pastContext = TaskMemory.shared.context(for: request, app: targetApp?.cleanName,
-                                                          threadID: continuation.map { $0.threadID ?? $0.id })
+        let startupAppName = (runBackground && existingBackgroundOnly ? app : targetApp)?.cleanName
+        let startupThreadID = continuation.map { $0.threadID ?? $0.id }
+        async let pastContext = TaskMemory.shared.context(for: request, app: startupAppName, threadID: startupThreadID)
         let firstObservation = await Observation.capture(app)
         guard !Task.isCancelled else { return }
         var routeHint = ""
         if continuation == nil, qa == nil {
             startPlace = (firstObservation.app?.cleanName, firstObservation.page?.url, firstObservation.page?.title)
-            if !isTest, !runDry, selectedText == nil, selectedFiles.isEmpty, annotation == nil,
+            if !existingBackgroundOnly, !isTest, !runDry, selectedText == nil, selectedFiles.isEmpty, annotation == nil,
                Self.workflowFirstOn, !Self.isQuestion(request), !Router.refersToContext(request),
                let replay = ReplayCache.shared.replayable(request: request, app: firstObservation.app?.cleanName,
                                                          url: firstObservation.page?.url, title: firstObservation.page?.title) {
@@ -1140,13 +1172,6 @@ final class Agent: ObservableObject {
         recordPhase("startup_observation_and_retrieval", since: startupTime)
         guard !Task.isCancelled else { return }
         log("startup: observation + task memory \(Int(Date().timeIntervalSince(memoryStart) * 1000)) ms · \(historyContext.count) context chars")
-        // "This tab", "my open github tab": work in the tab the user already has instead of re-opening the site.
-        var adoptionNote = ""
-        if runBackground, !runDry, continuation == nil, TabAdoptionRouting.requestsAdoption(request) {
-            adoptionNote = await adoptOpenTab()
-            guard !Task.isCancelled, isRunning else { return }
-        }
-
         var session: AgySession
         do { session = try Brain.session(model: modelOverride, provider: providerOverride) } catch { return finish(ok: false, error.localizedDescription) }
         self.session = session
@@ -1174,10 +1199,10 @@ final class Agent: ObservableObject {
         }
 
         var message = intro(request) + routeHint + historyContext
-        if NativeBackgroundCapability.enabled, runBackground, !isolatedBrowserJob {
+        if NativeBackgroundCapability.enabled, runBackground, !isolatedBrowserJob, !existingBackgroundOnly {
             message += "\nNative background lane: open_app selects or launches (without activating) one non-terminal app; act in its pinned window with e-ids or x/y from its latest screenshot: click (left/right, single/double), type, set_value, choose, scroll, key, secondary_action. Hover, drag, modifier clicks and hidden apps need foreground. Browser work stays in owned browser tabs."
         }
-        message += autonomyNote + adoptionNote
+        message += autonomyNote
         message += workersEnabled
             ? "\nParallel delegation available: up to \(pool.concurrency) independent worker sessions, model \(workerModel). Split substantial independent research/analysis/drafting/review work with delegate, then continue your own work. Use collect(wait:true) when only worker results remain. Small tasks should stay direct."
             : "\nParallel delegation is disabled; carry out this task directly."
@@ -1242,6 +1267,9 @@ final class Agent: ObservableObject {
                     + "Verify any result there; do not open the start URL again."
             }
             guard !Task.isCancelled, isRunning else { return }
+            if existingBackgroundOnly, Background.nativeWindowID != nil, obs.nativeWindow == nil {
+                return finish(ok: false, "The selected background window is no longer available. Nothing else was opened.")
+            }
             if obs.page != nil || obs.nativeWindow != nil { taskSurfaceReached = true }
             rememberTelegramTarget(app: obs.app, page: obs.page, window: obs.nativeWindow)
             let observeMs = Int(Date().timeIntervalSince(observeStart) * 1000)
@@ -2126,13 +2154,21 @@ final class Agent: ObservableObject {
             text += "\nThis task requires \(requiredImageOutputs) actual image output(s) to Telegram. Use images to discover source addresses, image to inspect actual pixels, then image with send:true. A text description or link is not delivery. Preserve this requirement in every parallel child goal. Never claim success without acknowledged media delivery."
         }
         if runBackground {
-            text += Background.usesExtension
-                ? "\nBackground web tasks use only Clinqy's own inactive tabs in the user's signed-in browser through the extension. Existing website sessions are shared with that profile. Never read or act on the user's other tabs. Browser password prompts or security dialogs may require the user. "
-                : "\nBackground mode uses a separate headless Chrome process and profile. Worker sign-ins are separate; ask the user to sign in through the Worker Chrome menu if needed. "
-            text += "Use open_url to open a task tab. "
-                + "Prefer files, PDF, media and supported service actions without opening apps. "
-                + "No Finder, native app input, clipboard, arbitrary shell or AppleScript is permitted in background mode. "
-                + "Use ask for missing input. Native-only work requires an explicit switch to foreground."
+            if existingBackgroundOnly {
+                let name = Background.app?.cleanName ?? "the selected app"
+                text += "\nThe user chose an existing background target in \(name). It is already bound."
+                if Background.tab != nil {
+                    text += " Use the current w-ids on that signed-in tab. Leave it open and in its current site. If the user takes it back, wait for hand-back."
+                } else {
+                    text += " Use e-ids from the pinned native window or coordinates from its latest screenshot. Use supported click, type, set_value, choose, scroll, key, and secondary_action. Read back results before claiming they succeeded."
+                }
+                text += " Stay in that target throughout the task. Keep the user's foreground app, other windows, and clipboard untouched."
+            } else {
+                text += Background.usesExtension
+                    ? "\nBackground web tasks use Clinqy's own inactive tabs in the user's signed-in browser through the extension. Existing website sessions are shared with that profile. Never read or act on the user's other tabs. "
+                    : "\nBackground web tasks use a separate headless Chrome process and profile. Worker sign-ins are separate; ask the user to sign in through the Worker Chrome menu if needed. "
+                text += "Use open_url to open a task tab. Prefer files, PDF, media and supported service actions without opening apps. Clipboard, arbitrary shell, and AppleScript require foreground mode."
+            }
 
         }
         // A write-up carried over from the last run: say what's already captured, so the model neither re-snaps old
@@ -2834,6 +2870,17 @@ final class Agent: ObservableObject {
         if let why = ActionContract.validate(action) {
             return .init(outcome: .refused, summary: "NOT RUN: " + why + ". Nothing was sent.", effect: .none)
         }
+        if runBackground, existingBackgroundOnly {
+            if kind == "open_app", let name = action["name"] as? String, let app = Background.app, !app.isTerminated,
+               ControlTargetSelection.app(named: name, among: [(app.cleanName, app.bundleIdentifier)]) != nil {
+                return .init(outcome: .init(delivery: .notAttempted, status: .confirmed),
+                             summary: "\(app.cleanName ?? name) is already the bound background target.")
+            }
+            if ["open_app", "open_url", "tab", "parallel_browser", "window"].contains(kind) {
+                return .init(outcome: .refused, summary: "This task stays in the existing window or tab already selected. Use its current controls. Nothing was sent.",
+                             effect: .look, rejectedProposal: true)
+            }
+        }
         if let page = context.page { reconcilePendingConnection(with: page) }
         if let why = blockedTarget(action, kind: kind, context: context) {
             log("  blocked: " + why)
@@ -2970,8 +3017,8 @@ final class Agent: ObservableObject {
                     await refresh(&context)
                     return .init(outcome: .refused, summary: "Foreground fallback was refused. Inspect the owned browser page and continue with browser tools only.", effect: .look)
                 }
-                if foregroundForbidden {
-                    return .init(outcome: .refused, summary: reason + " This task explicitly forbids switching to foreground.")
+                if foregroundForbidden || existingBackgroundOnly {
+                    return .init(outcome: .refused, summary: reason + " This task stays in background mode. Nothing was sent.")
                 }
                 // The native lane couldn't take it. A standing "always continue in foreground for <app>" answers
                 // without asking; otherwise offer to remember the choice for this app.
@@ -5058,51 +5105,92 @@ final class Agent: ObservableObject {
 
     /// How a request's open tab can be reached: the extension adopts it, else the browser's native window.
     static func adoptionLane(for request: String) -> TabAdoptionRouting.Lane {
-        guard Background.extensionPreferred else { return .unavailable }
         let name = BrowserTaskRouting.browser(in: request) ?? Background.browserName
         let browser = NSWorkspace.shared.runningApplications.first { $0.cleanName == name && !$0.isTerminated }
         return TabAdoptionRouting.lane(extensionConnected: browser.map { BrowserBridge.shared.canAdoptTabs(in: $0) } ?? false,
                                        nativeLaneEnabled: NativeBackgroundCapability.enabled && browser != nil)
     }
 
-    /// Finds the tab the request means, asks once if that's unclear, asks for consent on a new site, and adopts it.
-    /// Returns a note for the model (empty when nothing changes and a task tab is opened as usual).
-    private func adoptOpenTab() async -> String {
-        let name = BrowserTaskRouting.browser(in: request) ?? Background.browserName
-        switch Self.adoptionLane(for: request) {
-        case .unavailable:
-            log("  your open tab can't be reached (no Clinqy extension in \(name)); a task tab will be used")
-            return ""
-        case .nativeWindow:
-            guard !isolatedBrowserJob else { return "" }
-            nativeBrowserFallback = true
-            log("  no Clinqy extension in \(name): its window is the native fallback for your open tab")
-            return "\nThe user's open tab: no Clinqy extension is connected in \(name), so work in that tab as a native window — open_app \"\(name)\" pins its front window without activating it; then act with e-ids or x/y from its latest screenshot. Don't open a new browser tab for this."
-        case .extensionAdopt: break
+    /// Resolves the selected existing app without launching or activating it.
+    private func bindExistingBackgroundApplication(_ name: String) async -> String? {
+        guard !isolatedBrowserJob else { return "Choose the existing app in the Background window picker first." }
+        let target: ExplicitControlTarget
+        switch await resolveControlTarget(app: name, tab: nil) {
+        case .success(let match): target = match
+        case .failure(let refusal): return refusal.message + ". Nothing was opened."
         }
-        guard Background.usesExtension else { return "" }
+        let app = target.app
+        if let why = AccessBlocklist.appRefusal(name: app.cleanName, bundleID: app.bundleIdentifier, windowTitle: nil,
+                                               blocked: Config.value("BLOCKED_APPS"), allowed: Config.value("ALLOWED_APPS")) {
+            return why
+        }
+        if Self.existingProfileBrowser(app) {
+            let names = [name.lowercased(), app.cleanName?.lowercased(), app.bundleIdentifier?.lowercased()].compactMap { $0 }
+            let site = TabAdoptionRouting.siteHint(request)
+            let namesSite = TabAdoptionRouting.requestsAdoption(request) && site.map { site in
+                !names.contains(site) && BrowserTaskRouting.browser(in: site)?.lowercased() != app.cleanName?.lowercased()
+            } == true
+            return await adoptOpenTab(in: app, activeOnly: !namesSite)
+        }
+        if let why = NativeBackgroundCapability.appRefusal(app) { return why }
+        let scan = await AXEngine.scan(app)
+        guard !Task.isCancelled, isRunning else { return "Stopped" }
+        if let why = NativeBackgroundCapability.canObserve(app, window: scan.nativeWindow) { return why }
+        guard let window = scan.nativeWindow else { return "No readable window in \(app.cleanName ?? name) is available." }
+        if let why = AccessBlocklist.appRefusal(name: app.cleanName, bundleID: app.bundleIdentifier, windowTitle: scan.window,
+                                               blocked: Config.value("BLOCKED_APPS"), allowed: Config.value("ALLOWED_APPS")) {
+            return why
+        }
+        Background.app = app
+        let parent: AXUIElement? = AXEngine.attribute(window.element, kAXParentAttribute)
+        let isSheet = (AXEngine.attribute(window.element, kAXRoleAttribute) as String?) == "AXSheet"
+        Background.nativeWindowID = isSheet ? (parent.flatMap { AXEngine.windowID(of: $0) } ?? window.windowID) : window.windowID
+        steps.append(Step(text: "Working in your existing \(app.cleanName ?? name) window", state: .info))
+        log("  pinned existing app window \(window.windowID) without activating it")
+        return nil
+    }
+
+    /// Finds the requested open tab in the selected browser. A missing target never opens a replacement.
+    private func adoptOpenTab(in selectedBrowser: NSRunningApplication? = nil, activeOnly: Bool = false) async -> String? {
+        let requested = BrowserTaskRouting.browser(in: request)
+        let name = selectedBrowser?.cleanName ?? requested ?? Background.browserName
+        let browser: NSRunningApplication
+        if let selectedBrowser { browser = selectedBrowser }
+        else {
+            switch await resolveControlTarget(app: name, tab: nil) {
+            case .success(let target): browser = target.app
+            case .failure: return "No single existing \(name) window could be selected. Nothing was opened."
+            }
+        }
+        guard Self.existingProfileBrowser(browser), BrowserBridge.shared.canAdoptTabs(in: browser) else {
+            return "The Clinqy extension could not reach an existing signed-in tab in \(name). Nothing was opened."
+        }
         let candidates: [TabAdoptionRouting.Candidate]
-        do { candidates = try await BrowserBridge.shared.adoptionCandidates() }
-        catch { log("  couldn't list your open tabs: \(error.localizedDescription)"); return "" }
+        do { candidates = try await BrowserBridge.shared.adoptionCandidates(in: browser) }
+        catch { return "Couldn't list your open \(name) tabs: \(error.localizedDescription)" }
         var chosen: TabAdoptionRouting.Candidate?
-        switch TabAdoptionRouting.choose(request, candidates: candidates) {
+        switch TabAdoptionRouting.choose(activeOnly ? "this tab" : request, candidates: candidates) {
         case .none:
-            log("  no open tab matches the request; a task tab will be opened")
-            return ""
+            return "No open tab in \(name) matched the request. Nothing was opened."
         case .adopt(let id): chosen = candidates.first { $0.id == id }
         case .ask(let ids):
             let options = ids.prefix(4).compactMap { id in candidates.first { $0.id == id } }
             let labels = options.map { "\(String($0.title.prefix(60))) — \(AskingPolicy.host(of: $0.url) ?? $0.url)" }
-            let reply = await askUser("Which of your open tabs should I work in?", options: labels + ["Open a new tab instead"])
-            guard let reply, let index = labels.firstIndex(of: reply) else { return "" }
+            let reply = await askUser("Which of your open tabs should I work in?", options: labels + ["Stop task"])
+            guard let reply, let index = labels.firstIndex(of: reply) else { return "No tab was selected. Nothing was opened." }
             chosen = options[index]
         }
-        guard let tab = chosen, isRunning, !Task.isCancelled else { return "" }
-        return await adoptChosen(tab, askConsent: true)
+        guard let tab = chosen, isRunning, !Task.isCancelled else { return "No tab was selected. Nothing was opened." }
+        let note = await adoptChosen(tab, in: browser, askConsent: true)
+        return adoptedTab != nil ? nil : note.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private func adoptChosen(_ tab: TabAdoptionRouting.Candidate, askConsent: Bool) async -> String {
-        guard let site = AskingPolicy.scope(url: tab.url) else { return "" }
+    private static func existingProfileBrowser(_ app: NSRunningApplication) -> Bool {
+        Launcher.isBrowser(app) || app.bundleIdentifier == "com.ardia.browser"
+    }
+
+    private func adoptChosen(_ tab: TabAdoptionRouting.Candidate, in browser: NSRunningApplication?, askConsent: Bool) async -> String {
+        guard let site = AskingPolicy.scope(url: tab.url) else { return "Could not establish the selected tab's site. Nothing was opened." }
         if let why = AccessBlocklist.originRefusal(url: tab.url, blocked: Config.value("BLOCKED_ORIGINS"), allowed: Config.value("ALLOWED_ORIGINS")) {
             log("  " + why)
             return "\nThe user's open \(site) tab was not used: \(why)"
@@ -5110,12 +5198,12 @@ final class Agent: ObservableObject {
         let trusted = alwaysAllow.allows(Self.adoptTabRuleKind, scope: site)
             || AskingPolicy.list(Config.value("ALLOWED_ORIGINS")).contains { AskingPolicy.hostMatches(site, pattern: $0) }
         if askConsent, !trusted {
-            let reply = await askUser("Work in your open \(site) tab?", options: TabAdoptionRouting.consentOptions(site: site))
+            let options = existingBackgroundOnly ? ["Yes", "Yes, always on \(site)", "Stop task"] : TabAdoptionRouting.consentOptions(site: site)
+            let reply = await askUser("Work in your open \(site) tab?", options: options)
             guard isRunning, !Task.isCancelled else { return "" }
             switch TabAdoptionRouting.consent(reply) {
             case .newTab:
-                log("  you chose a new tab instead of your open \(site) tab")
-                return "\nThe user chose not to share their open \(site) tab: open a task tab with open_url as usual and leave theirs alone."
+                return "Permission to use the open \(site) tab was not granted. Nothing was opened."
             case .adoptAlways:
                 if !alwaysAllow.add(Self.adoptTabRuleKind, scope: site) { log("  couldn't save the rule for \(site)") }
             case .adopt: break
@@ -5123,10 +5211,10 @@ final class Agent: ObservableObject {
         }
         do {
             let bridge = BrowserBridge.shared
-            let info = try await bridge.adopt(tabID: tab.id, url: tab.url)
+            let info = try await bridge.adopt(tabID: tab.id, url: tab.url, in: browser)
             guard isRunning, !Task.isCancelled else { return "" }
             Background.tab = info
-            Background.app = NSWorkspace.shared.runningApplications.first { $0.cleanName == Background.browserName && bridge.isConnected($0) } ?? Background.app
+            Background.app = browser ?? Background.app
             Background.nativeWindowID = nil
             adoptedTab = (info.id, info.url, site)
             releasedAdoptedTab = nil
@@ -5136,7 +5224,7 @@ final class Agent: ObservableObject {
             return "\nYou are working in the user's own open tab (tab \(info.id), \(site)), adopted for this run: observe it with look and act with its w-ids like a task tab; it stays in the background. Don't close it or navigate it to another site. If the user acts in it, Clinqy lets go and the run pauses until they hand it back."
         } catch {
             log("  couldn't work in your open tab: \(error.localizedDescription)")
-            return "\nThe user's open \(site) tab couldn't be used (\(error.localizedDescription)); open a task tab with open_url instead."
+            return "The open \(site) tab couldn't be used (\(error.localizedDescription)). Nothing was opened."
         }
     }
 
@@ -5147,6 +5235,7 @@ final class Agent: ObservableObject {
         if reason == "closed" {
             log("  you closed the tab Clinqy was working in")
             steps.append(Step(text: "You closed your \(tab.site) tab — Clinqy stopped using it", state: .info))
+            if existingBackgroundOnly { finish(ok: false, "The selected background tab was closed. Nothing else was opened.") }
             return
         }
         releasedAdoptedTab = tab
@@ -5162,20 +5251,20 @@ final class Agent: ObservableObject {
     /// Handed back: adopt the same tab again (its site may have changed while the user had it).
     private func readoptAfterHandBack() async -> String {
         guard let released = releasedAdoptedTab else { return "" }
-        let current = (try? await BrowserBridge.shared.adoptionCandidates())?.first { $0.id == released.id }
+        let current = (try? await BrowserBridge.shared.adoptionCandidates(in: Background.app))?.first { $0.id == released.id }
         guard let current else {
             releasedAdoptedTab = nil
-            return " Your tab is no longer open; continue in a task tab with open_url."
+            return " Your tab is no longer available. No replacement was opened."
         }
         let sameSite = AskingPolicy.scope(url: current.url) == released.site
-        let note = await adoptChosen(current, askConsent: !sameSite)
+        let note = await adoptChosen(current, in: Background.app, askConsent: !sameSite)
         return adoptedTab?.id == released.id ? " Clinqy is working in your tab again: " + (current.title.isEmpty ? current.url : String(current.title.prefix(80))) + "." : note
     }
 
     private func nativeBackgroundCandidate(named name: String) -> NSRunningApplication? {
         let key = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let matches = NSWorkspace.shared.runningApplications.filter {
-            !$0.isTerminated && (!Launcher.isBrowser($0) || (nativeBrowserFallback && !BrowserBridge.shared.isConnected($0))) && $0.processIdentifier != getpid()
+            !$0.isTerminated && !Launcher.isBrowser($0) && $0.processIdentifier != getpid()
                 && ($0.cleanName?.lowercased() == key || $0.bundleIdentifier?.lowercased() == key)
         }
         return matches.count == 1 ? matches[0] : nil
@@ -5953,8 +6042,7 @@ final class Agent: ObservableObject {
             context.page = nil; context.webArea = nil
             if let tab = Background.tab, let page = await BrowserBridge.shared.snapshot(of: tab) { adopt(page, into: &context); context.webArea = page.estimatedArea }
             else if let opener = await restoreOwnedOpenerObservation() { adopt(opener, into: &context); context.webArea = opener.estimatedArea }
-            else if NativeBackgroundCapability.enabled, let app = Background.app, !Launcher.isBrowser(app) || !BrowserBridge.shared.isConnected(app),
-                    let windowID = Background.nativeWindowID {
+            else if NativeBackgroundCapability.enabled, let app = Background.app, let windowID = Background.nativeWindowID {
                 let scan = await AXEngine.scan(app, windowID: windowID)
                 guard NativeBackgroundCapability.canObserve(app, window: scan.nativeWindow) == nil else { return }
                 context.app = app; context.identity = scan.nativeWindow?.identity
@@ -6814,7 +6902,7 @@ final class Agent: ObservableObject {
         if ok, !declined.isEmpty, text != "Stopped", !text.lowercased().contains("skipped by you") { text += "\n" + declined.summary }
         let progressed = steps.filter { $0.state == .ok }.count >= 10
         let limit = progressed ? 12 : 3
-        let continues = !isolatedBrowserJob && !externalRun && !ok && !isTest && !runDry && qa == nil && autoContinues < limit
+        let continues = !isolatedBrowserJob && !externalRun && !existingBackgroundOnly && !ok && !isTest && !runDry && qa == nil && autoContinues < limit
             && (text.hasPrefix("Ran out of steps") || text.hasPrefix("I got stuck on"))
         // Persist before publishing completion to callbacks, receipts, history or notifications.
         if !continues {
@@ -7064,7 +7152,9 @@ struct Observation {
             if page.ready == "loading" { text += "\n(The page is still loading.)" }
             if let problem = page.problem { text += "\n(Couldn't read the page: \(problem). Use look and click by position, or read.)" }
         } else if Launcher.isBrowser(app) {
-            text += "\n(Foreground browser control: use the Accessibility e-ids above for page controls, or look and screenshot coordinates if needed. Use read for text, open_url for navigation, and key for browser shortcuts. The extension is optional; continue this task without requesting its installation.)"
+            text += Background.active
+                ? "\n(Pinned browser window: use the Accessibility e-ids above or fresh screenshot coordinates in this window.)"
+                : "\n(Foreground browser control: use the Accessibility e-ids above for page controls, or look and screenshot coordinates if needed. Use read for text, open_url for navigation, and key for browser shortcuts. The extension is optional; continue this task without requesting its installation.)"
         }
         return text
     }
@@ -7091,9 +7181,8 @@ struct Observation {
     @MainActor
     static func capture(_ preferred: NSRunningApplication?) async -> Observation {
         if Background.active {
-            // A browser without the extension is pinned only as the native fallback for the user's open tab.
             if NativeBackgroundCapability.enabled, Background.tab == nil, let app = Background.app,
-               !Launcher.isBrowser(app) || !BrowserBridge.shared.isConnected(app), let windowID = Background.nativeWindowID {
+               let windowID = Background.nativeWindowID {
                 let scan = await AXEngine.scan(app, windowID: windowID)
                 guard NativeBackgroundCapability.canObserve(app, window: scan.nativeWindow) == nil else {
                     return Observation(app: app, elements: [], fingerprint: 0, window: "Pinned native window unavailable; no input may be sent")

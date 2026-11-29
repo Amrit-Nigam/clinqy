@@ -65,6 +65,8 @@ enum Secrets { static func mask(_ text: String) -> String { text } }
         check(TabAdoptionRouting.siteHint("In my open github tab, star it") == "github", "site named before 'tab'")
         check(TabAdoptionRouting.siteHint("In the already open gmail, archive it") == "gmail", "site after 'already open'")
         check(TabAdoptionRouting.siteHint("Summarize this tab") == nil, "'this tab' names no site")
+        check(TabAdoptionRouting.siteHint("In my open Arc window, summarize the page") == nil, "a named browser window is not a site hint")
+        check(TabAdoptionRouting.siteHint("In my open Gmail tab in Arc, archive it") == "gmail", "the named site remains the tab hint")
         check(TabAdoptionRouting.siteHint("Use my open tab for https://www.example.com/x") == "example.com", "explicit URL names the site")
         let open: [TabAdoptionRouting.Candidate] = [
             .init(id: 1, title: "repo · GitHub", url: "https://github.com/me/repo", active: true, lastFocusedWindow: true),
@@ -89,6 +91,25 @@ enum Secrets { static func mask(_ text: String) -> String { text } }
         // Live report C2/W1: background app requests run on the main agent's native lane, not in isolated browser jobs.
         let apps: Set<String> = ["textedit", "whatsapp", "notes", "slack", "google chrome", "github desktop"]
         let installed = { (name: String) in apps.contains(name) }
+        let running = { (name: String) in ["chatgpt", "whatsapp", "ardia"].contains(name) }
+        let target = { (message: String) in BackgroundRouting.existingApplication(in: message, isRunning: running) }
+        let selected = BackgroundRouting.existingApplicationRequest("Summarize the open conversation", bundleID: "com.openai.chat")
+        check(target(selected) == "com.openai.chat", "composer selection preserves the exact running-app identity")
+        let rehearsal = BackgroundRouting.existingApplicationRequest("Dry run: Type a test note", bundleID: "com.openai.chat")
+        check(rehearsal.hasPrefix("Dry run: background:") && target(rehearsal) == "com.openai.chat", "selected app preserves rehearsal mode")
+        check(BackgroundRouting.lane(for: selected + " and inspect https://example.com") == .mainAgent,
+              "a selected app stays on the controller that can use a pinned native window")
+        check(target("In ChatGPT, summarize the open conversation") == "chatgpt", "explicit running native app is pinned first")
+        check(target("Use WhatsApp to read the current conversation") == "whatsapp", "use names a running app directly")
+        check(target("In my already-open ChatGPT window, summarize the conversation") == "chatgpt", "explicit existing native window")
+        check(target("Use my open TextEdit window to read the draft") == "textedit", "an explicit existing-only request survives a closed app")
+        check(target("Use my existing ChatGPT app to read the conversation") == "chatgpt", "explicit app wording pins a running desktop app")
+        check(target("While I work in Ardia, use ChatGPT to summarize the open conversation") == "chatgpt", "the user's foreground app is not the task target")
+        check(target("Open ChatGPT and start a new conversation") == nil, "an ordinary app launch keeps its existing route")
+        check(target("In ChatGPT Web, summarize the conversation") == nil, "web version is not the desktop app")
+        check(target("Type “In ChatGPT, do something”") == nil, "quoted task text cannot choose the target")
+        check(target("Use my open ChatGPT tab to read the conversation") == nil, "existing tabs route through tab adoption")
+        check(target("In TextEdit, summarize the open document") == nil, "a plain target can keep existing behavior when the app is closed")
         let lane = { (text: String) in BackgroundRouting.lane(for: text, isApp: installed) }
         check(lane("In TextEdit, type hello world and make it bold.") == .mainAgent, "TextEdit request stays native")
         check(lane("Use TextEdit to edit the document at /tmp/clinqy-chrome-qa/local.txt") == .mainAgent,

@@ -204,6 +204,12 @@ final class TelegramAPI: URLProtocol {
             check(!ExecutionMode.parse(&text).foregroundForbidden, "quoted text never creates a mode restriction")
         }
         for text in ["in the background: open https://example.com", "read the file in background mode"] { var value = text; check(ExecutionMode.choice(&value) == true, "explicit Background routing") }
+        check(ExecutionMode.usesBrowserExtension(extensionPreferred: false, useExistingBrowserProfile: true),
+              "an existing browser target uses its signed-in profile even with the headless preference")
+        check(!ExecutionMode.usesBrowserExtension(extensionPreferred: false, useExistingBrowserProfile: false),
+              "ordinary browser tasks keep the configured private-worker preference")
+        check(ExecutionMode.usesBrowserExtension(extensionPreferred: true, useExistingBrowserProfile: false),
+              "ordinary browser tasks still follow the extension preference")
         for text in ["change the background color", "blur the people in the background", "type \"use normal mode\"", "calculate the normal mode of a distribution"] { var value = text; check(ExecutionMode.choice(&value) == nil, "task content is not execution mode: \(text)") }
         check(!Telegram.isBrowserJob("msg mom hi on whatsapp"), "Telegram msg on whatsapp takes the native path")
         check(!Telegram.isBrowserJob("in WhatsApp, send mom the youtube link"), "Telegram WhatsApp target is never a browser job")

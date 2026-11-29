@@ -9,6 +9,11 @@ enum ExecutionMode {
 
     static func choice(_ request: inout String) -> Bool? { parse(&request).background }
 
+    /// A request scoped to a user's existing browser must use its own profile for this run.
+    static func usesBrowserExtension(extensionPreferred: Bool, useExistingBrowserProfile: Bool) -> Bool {
+        extensionPreferred || useExistingBrowserProfile
+    }
+
     static func parse(_ request: inout String) -> Selection {
         // Words that can sit between "not" and "background": "don't use", "not as a", "do not run this in the".
         let filler = #"(?:(?:do|run|use|using|put|keep|make|go|work|it|it's|this|that|one|is|be|in|into|as|a|an|the|on|my|please|just)\s+){0,5}"#

@@ -1,9 +1,7 @@
 import AppKit
 
-/// Background tasks use supported direct tools and owned browser tabs only. Native app
-/// input, shared clipboard use and arbitrary scripts require attention and an explicit foreground switch.
-/// This type also retains experimental native-window bookkeeping; those mechanisms are not a guarantee that
-/// arbitrary native apps can run without focus. Local work requires an awake Mac and a running Clinqy process.
+/// Background tasks use supported direct tools, owned browser tabs, and pinned native windows.
+/// Actions outside the available route require attention. Local work requires an awake Mac and a running Clinqy process.
 @MainActor
 enum Background {
     final class State {
@@ -96,8 +94,9 @@ enum Background {
 
     static func chooseBrowser(_ name: String?) { state.browserOverride = name }
 
-    static func begin(_ on: Bool) {
-        usesExtension = extensionPreferred
+    static func begin(_ on: Bool, useExistingBrowserProfile: Bool = false) {
+        usesExtension = ExecutionMode.usesBrowserExtension(extensionPreferred: extensionPreferred,
+                                                           useExistingBrowserProfile: on && useExistingBrowserProfile)
         if on {
             BrowserBridge.shared.beginBackgroundRun()
             if !usesExtension { ChromeWorker.shared.runStarted() }

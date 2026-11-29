@@ -303,6 +303,13 @@ struct CommandView: View {
     let onMic: () -> Void
     let onClose: () -> Void
     @FocusState private var focused: Bool
+    private struct BackgroundApp: Identifiable {
+        let id: String
+        let name: String
+    }
+    @State private var backgroundApp: BackgroundApp?
+    @State private var backgroundAppsExpanded = false
+    @State private var openApps: [BackgroundApp] = []
 
     private let suggestions = [
         ("bubble.left.fill", "Say good morning to mom on WhatsApp"),
@@ -343,13 +350,43 @@ struct CommandView: View {
         return String(rest)
     }
 
-    private func submitInput() {
-        if agent.newTaskMode { if agent.submitNewRequest(agent.input) { onClose() } }
-        else if review.pending != nil { review.decide(false, note: agent.input); agent.input = "" }
-        else if agent.question != nil { agent.answer(agent.input) }
-        else if agent.isRunning { agent.addContext(agent.input); onClose() }
-        else if let entry = fixable { submitFix(entry, agent.input) }
-        else { agent.submit(agent.input) }
+    private var canChooseBackgroundApp: Bool {
+        agent.newTaskMode || (!agent.isRunning && agent.question == nil && review.pending == nil && fixable == nil)
+    }
+
+    private func refreshOpenApps() {
+        let running = NSWorkspace.shared.runningApplications.compactMap { app -> BackgroundApp? in
+            guard app.activationPolicy == .regular, !app.isTerminated, app.processIdentifier != getpid(),
+                  let id = app.bundleIdentifier, let name = app.cleanName else { return nil }
+            return BackgroundApp(id: id, name: name)
+        }
+        openApps = Dictionary(grouping: running, by: \.id).values.compactMap { matches in
+            matches.count == 1 ? matches.first : nil
+        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    private func submitInput() { submitInput(agent.input) }
+
+    private func submitInput(_ text: String) {
+        if canChooseBackgroundApp {
+            let task = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !task.isEmpty else { return }
+            let request = backgroundApp.map { BackgroundRouting.existingApplicationRequest(task, bundleID: $0.id) } ?? task
+            if agent.newTaskMode || backgroundApp != nil {
+                guard agent.submitNewRequest(request) else { return }
+                backgroundApp = nil
+                backgroundAppsExpanded = false
+                onClose()
+            } else {
+                backgroundApp = nil
+                agent.submit(request)
+            }
+            return
+        }
+        if review.pending != nil { review.decide(false, note: text); agent.input = "" }
+        else if agent.question != nil { agent.answer(text) }
+        else if agent.isRunning { agent.addContext(text); onClose() }
+        else if let entry = fixable { submitFix(entry, text) }
     }
 
     private var placeholder: String {
@@ -396,20 +433,20 @@ struct CommandView: View {
                         .padding(.horizontal, 18)
                         .padding(.top, 12)
                 }
-                if let selected = agent.selectedText, !agent.isRunning {
+                if let selected = agent.selectedText, !agent.isRunning, backgroundApp == nil {
                     SelectionChip(text: selected) { agent.selectedText = nil }
                         .padding(.horizontal, 18)
                         .padding(.top, 12)
                         .transition(.opacity)
                 }
-                if !agent.selectedFiles.isEmpty, !agent.isRunning {
+                if !agent.selectedFiles.isEmpty, !agent.isRunning, backgroundApp == nil {
                     ContextChip(icon: "doc.on.doc", text: agent.selectedFiles.count == 1 ? agent.selectedFiles[0].lastPathComponent
                                 : "\(agent.selectedFiles.count) files · " + agent.selectedFiles.map(\.lastPathComponent).joined(separator: ", ")) { agent.selectedFiles = [] }
                         .padding(.horizontal, 18)
                         .padding(.top, 12)
                         .transition(.opacity)
                 }
-                if let copied = agent.copied, agent.selectedText == nil, agent.selectedFiles.isEmpty, !agent.isRunning {
+                if let copied = agent.copied, agent.selectedText == nil, agent.selectedFiles.isEmpty, !agent.isRunning, backgroundApp == nil {
                     ContextChip(icon: "doc.on.clipboard", text: "Copied \(Clipboard.describeAge(copied.age)) · "
                                 + (copied.text.map { $0.replacingOccurrences(of: "\n", with: " ") }
                                    ?? copied.files.map(\.lastPathComponent).joined(separator: ", "))) { agent.copied = nil }
@@ -417,13 +454,14 @@ struct CommandView: View {
                         .padding(.top, 12)
                         .transition(.opacity)
                 }
-                if let circled = agent.annotation, !agent.isRunning {
+                if let circled = agent.annotation, !agent.isRunning, backgroundApp == nil {
                     ContextChip(icon: "lasso", text: "Circled area · \(Int(circled.rect.width))×\(Int(circled.rect.height))") { agent.annotation = nil }
                         .padding(.horizontal, 18)
                         .padding(.top, 12)
                         .transition(.opacity)
                 }
                 bar
+                if canChooseBackgroundApp && !voice.isListening { backgroundAppMenu }
                 if showBody {
                     Rectangle().fill(DS.hairline).frame(height: 1)
                     content
@@ -446,8 +484,13 @@ struct CommandView: View {
         }
         .frame(width: CommandPanel.size.width, height: CommandPanel.size.height, alignment: .top)
         .environment(\.colorScheme, .dark)
-        .onAppear { focused = true }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in focused = true }
+        .onAppear { focused = true; refreshOpenApps() }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+            focused = true
+            refreshOpenApps()
+        }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didLaunchApplicationNotification)) { _ in refreshOpenApps() }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification)) { _ in refreshOpenApps() }
     }
 
     private var showBody: Bool {
@@ -507,6 +550,42 @@ struct CommandView: View {
         .frame(height: 64)
     }
 
+    private var backgroundAppMenu: some View {
+        DisclosureGroup(isExpanded: $backgroundAppsExpanded) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 5) {
+                    backgroundAppOption("Use task or settings", app: nil)
+                    ForEach(openApps) { app in
+                        let label = openApps.contains { $0.id != app.id && $0.name == app.name } ? "\(app.name) (\(app.id))" : app.name
+                        backgroundAppOption(label, app: app)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 120)
+        } label: {
+            Label("Background app: \(backgroundApp?.name ?? "Use task or settings")", systemImage: "macwindow.on.rectangle")
+                .font(.system(size: 11)).foregroundStyle(DS.secondary)
+                .help("Choose an open app for this typed task. Its window stays in place while you work elsewhere.")
+        }
+        .padding(.horizontal, 18)
+        .padding(.bottom, 8)
+    }
+
+    private func backgroundAppOption(_ label: String, app: BackgroundApp?) -> some View {
+        Button {
+            backgroundApp = app
+            backgroundAppsExpanded = false
+            focused = true
+        } label: {
+            Text(label)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 3)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
     @ViewBuilder private var content: some View {
         if skillsTab.on && agent.question == nil && !voice.isListening {
             SkillsView(onRun: { skill in
@@ -559,7 +638,9 @@ struct CommandView: View {
         } else if agent.steps.isEmpty && agent.answer.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
                 ForEach(suggestions, id: \.1) { icon, text in
-                    SuggestionRow(icon: icon, text: text) { agent.submit(text) }
+                    SuggestionRow(icon: icon, text: text) {
+                        if canChooseBackgroundApp { submitInput(text) } else { agent.submit(text) }
+                    }
                 }
             }
         } else {

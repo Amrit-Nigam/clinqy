@@ -95,7 +95,13 @@ Questions have task-specific reply buttons that expire after answering. Reply to
 
 Run `tests/telegram.sh` and `node tests/telegram-screenshot.mjs` to check conversation routing, attachment handling and screenshot targeting with mocked APIs. `tests/site/telegram-review.html` is a local-only demo form for background conversation checks; it never sends an application anywhere.
 
-## Isolated background work (Mac)
+## Background work in existing windows (Mac)
+
+In the command bar, choose a running app from **Background app** and send your request. For example, choose the open ChatGPT app and ask Clinqy to summarize the current conversation while you keep working in Ardia. You can also say “In the background: In my open ChatGPT window, summarize the current conversation.” Clinqy pins the target window and leaves your foreground app active. Keep the target window open and unminimized.
+
+For an existing browser tab, use “my open Gmail tab” or choose the running browser from **Background app**. Tab adoption uses the connected profile and keeps its sessions. If Clinqy cannot reach the requested target, it reports the blocker. You can start a separate browser task explicitly when you want a new tab.
+
+### Background web sessions
 
 Background web tasks default to **Clinqy's own inactive tabs in your signed-in browser**, controlled through the Clinqy extension. They appear in a **Clinqy** tab group where supported (Arc uses separate tabs) while you continue using other tabs, windows or apps. The task stays pinned to its browser connection and can only read or act on its own tabs. Existing website sessions are shared with that browser profile; password-manager prompts, security dialogs and expired logins may still need your input. Chrome displays its debugging indicator while the task is attached.
 
@@ -107,7 +113,7 @@ Normal foreground navigation also uses the extension when connected: one request
 
 **Separate headless Chrome** remains available in Background settings, or via `BACKGROUND_WEB_MODE=headless` in the settings file (`extension` selects signed-in tabs). This option uses its own data directory at `~/Library/Application Support/Clinqy/ChromeWorker/` and separate sign-ins. Use **Clinqy menu → Sign In to Worker Chrome…**, then **Finish Worker Chrome Sign-in** before running a headless task.
 
-Use **Show Background Work** to open the task tab, or the screenshot view in headless mode. Files, PDFs, media and supported services use direct tools. Finder reveal, native app input, clipboard shortcuts, arbitrary shell/AppleScript and conversions that open iWork require an explicit switch to foreground mode. Background browser control is not a separate macOS desktop or sandbox for native apps.
+Use **Show Background Work** to open the task view. Files, PDFs, media and supported services use direct tools. For native windows, Clinqy uses the supported Accessibility or pinned-window input path. Operations such as shared clipboard shortcuts and arbitrary AppleScript require foreground access.
 
 **Tasks & Recovery…** and Telegram **`/tasks`** read the same persisted task state: current stage, completed steps, last confirmed action and results. Requests, attachment paths and checkpoints are saved in owner-only `~/Library/Application Support/Clinqy/tasks.sqlite`. Existing `tasks.json` records are imported once; the original file is preserved. Writes update a single durable SQLite row per checkpoint; the UI holds recent tasks while older records remain searchable by ID. After a restart, active tasks become **Interrupted**, retaining any in-flight action marker. They never resume or repeat sends/submissions automatically. Check the real outcome and send fresh instructions. Restored queued requests require review: start them in the Mac panel or use **`/run <id>`** in the paired Telegram chat. Missing files and unreadable task storage prevent execution. Downloading/staged attachments and unanswered questions are not resumed; resend any message that did not receive an acceptance reply.
 
@@ -129,7 +135,7 @@ Verification first offers autonomous inspection before asking whether an outcome
 
 Native screenshots use ScreenCaptureKit with an exact window identity, paired with Accessibility elements and coordinate geometry. Screen Recording permits capture; Accessibility permits supported UI actions. Grant both to the installed Clinqy app in **System Settings → Privacy & Security**, then reopen it when macOS requests it. A permission granted to a terminal or another app does not automatically grant it to Clinqy.
 
-Capturing an occluded window does not make keyboard or pointer input independent of the foreground desktop. macOS process-targeted events do not identify a specific window, and individual applications differ in their focus behavior. Clinqy therefore keeps generic native app input behind the foreground handoff described above. Minimized or unavailable windows cannot supply trustworthy fresh visual evidence. No browser extension is needed for native Accessibility reading or window capture; the extension is needed for the default signed-in background browser route.
+A native window can be covered while Clinqy captures it and uses supported pinned-window input. Individual apps differ in the Accessibility actions and background input they accept. Minimized or unavailable windows cannot supply fresh visual evidence. Native Accessibility and capture use macOS permissions. Browser tab adoption uses the Clinqy extension.
 
 Available model adapters are Claude Code, Codex and Antigravity CLIs; Anthropic, OpenAI, Gemini and OpenRouter APIs; Ollama and an OpenAI-compatible endpoint. Image support also depends on the selected model and endpoint. Configuring an adapter does not establish that every model has passed live visual-control tests. Use `clinqy model test` to check your configured connection, then start with an observable, reversible task such as “open Calculator and calculate 12 × 7.” Use a background request such as “in Google Chrome, open example.com and report its page title” to exercise isolated browser work.
 
@@ -206,10 +212,10 @@ Click the gear on the command bar, or the tray icon → **Dashboard…**, for th
 
 ### Background tasks
 
-Say "in the background" in a request, or turn on **Background** on the bar, and Clinqy works in a hidden Chrome or Edge with its own profile while you keep your mouse, keyboard and windows. A small badge shows it's working: click it to watch, pause, steer or stop.
+Say “in the background” or choose an open app from **Background app** on the command bar. A small badge lets you watch, pause, steer, or stop the task.
 
-- Web pages, files and PDFs work hidden. Sites that need a login: sign in once under **Background → Sign in…**, because the hidden browser has its own sign-ins.
-- If a task needs a desktop app, a card in the top right says **Clinqy needs the foreground**, with **Run in foreground**, **Keep in background** and **Stop task**. It waits for you, and tells you when it switches.
+- Existing browser tabs keep their signed-in profile. Background settings also offer a separate headless Chrome profile for tasks that need one.
+- Clinqy reports unavailable selected windows and unsupported background actions. The normal foreground mode remains available when you choose to give an app the foreground.
 - Questions and form reviews come on the same card, which never takes the keyboard from you.
 
 ### Using it
