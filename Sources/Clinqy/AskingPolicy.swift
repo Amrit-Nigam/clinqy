@@ -756,7 +756,7 @@ enum PlanGate {
     /// Actions that never change anything.
     static let readOnlyKinds: Set<String> = [
         "read", "look", "snap", "snapshot", "verify", "wait", "recall", "think", "plan", "capabilities", "extract", "images",
-        "image", "scroll", "hover", "ask", "show", "point", "mark", "dictionary", "assert", "collect",
+        "image", "scroll", "hover", "ask", "show", "point", "mark", "annotate", "dictionary", "assert", "collect", "connections", "connection_tools",
     ]
 
     static func applies(autonomy: Autonomy, override: TaskAutonomyOverride?, dryRun: Bool) -> Bool {

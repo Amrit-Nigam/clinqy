@@ -9,10 +9,11 @@ enum BackgroundPolicy {
         let kind = (action["do"] as? String ?? "").lowercased()
         let webID = (action["id"] as? String)?.lowercased().hasPrefix("w") == true
         switch kind {
-        case "parallel_browser": return .api
+        case "parallel_browser", "connections", "connection_tools", "connection_call": return .api
         case "tab" where allowTabDiscovery && (action["op"] as? String ?? "list").lowercased() == "list":
             return .browser // Explicit existing-tab requests may discover URLs before creating a task page.
         case "open_url": return .browser
+        case "annotate", "point", "mark": return .attention("Drawing annotations requires the target in the foreground so the user can see them.")
         case "open_app":
             let name = (action["name"] as? String ?? "").lowercased()
             if ["chrome", "google chrome", "arc", "brave", "brave browser", "edge", "microsoft edge", "browser"].contains(name) { return .browser }

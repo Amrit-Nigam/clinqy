@@ -28,7 +28,7 @@ struct CompletionEvidence {
     // UI delivery, arbitrary scripts and generated artifacts, where delivery alone is weaker evidence.
     static let mutations: Set<String> = ["click", "right_click", "double_click", "drag", "type", "choose", "fill",
         "set_value", "secondary_action", "autofill", "upload", "key", "menu", "set_state", "window", "shell", "applescript", "paste_snaps",
-        "pdf", "table", "media"]
+        "pdf", "table", "media", "connection_call"]
     /// Scripts and generated artifacts: a successful run is never evidence of the requested result.
     static let alwaysVerify: Set<String> = ["shell", "applescript", "paste_snaps", "pdf", "table", "media"]
     /// An input from an earlier segment of the same task is still unresolved: the goal is not verified.

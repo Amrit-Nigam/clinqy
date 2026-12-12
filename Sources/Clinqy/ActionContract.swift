@@ -29,6 +29,7 @@ enum ActionContract {
         "ask": Spec(keys: ["question", "options", "sensitive", "plan"]),
         "key": Spec(keys: ["keys", "expect"]),
         "scroll": Spec(keys: ["id", "dir", "direction", "unit", "amount"]),
+        "annotate": Spec(keys: ["marks"]),
         "open_app": Spec(keys: ["name"]),
         "open_url": Spec(keys: ["url"]),
         "menu": Spec(keys: ["path"]),
@@ -39,6 +40,9 @@ enum ActionContract {
         "look": Spec(keys: ["query", "role"]),
         "plan": Spec(keys: ["steps", "supersede"]),
         "capabilities": Spec(keys: ["query"]),
+        "connections": Spec(keys: []),
+        "connection_tools": Spec(keys: ["connection", "query"]),
+        "connection_call": Spec(keys: ["connection", "tool", "arguments", "step"]),
         "paste_snaps": Spec(keys: []),
         "verify": Spec(keys: ["text", "url", "value", "id", "path", "contains", "seconds", "visual", "user_confirms", "sha256", "min_bytes", "step"]),
         "shell": Spec(keys: ["cmd"]),
@@ -54,11 +58,11 @@ enum ActionContract {
     /// Every action name the Mac standalone dispatcher routes. The prompt, parser and dispatcher are checked against it.
     static let supportedKinds: Set<String> = [
         "open_app", "open_url", "click", "hover", "right_click", "double_click", "drag", "type", "key", "choose", "scroll",
-        "menu", "window", "tab", "point", "mark", "read", "images", "image", "ask", "show", "verify", "assert", "snap",
+        "menu", "window", "tab", "point", "mark", "annotate", "read", "images", "image", "ask", "show", "verify", "assert", "snap",
         "paste_snaps", "pdf", "media", "upload", "review", "application", "email", "extract", "table", "event", "reminder",
         "files", "look", "wait", "recall", "remember", "remember_answer", "autofill", "think", "schedule", "dictionary",
         "applescript", "shell", "parallel_browser", "calendar", "set_state", "delegate", "collect", "plan", "capabilities",
-        "set_value", "secondary_action",
+        "set_value", "secondary_action", "connections", "connection_tools", "connection_call",
     ]
 
     /// Operations that only read. Only these two actions have a read-only `info` operation; `op` on anything else
@@ -72,7 +76,10 @@ enum ActionContract {
         var ranked: [(kind: String, score: Int)] = []
         for kind in supportedKinds.sorted() {
             let spec = specs[kind]
-            let aliases = kind == "set_state" ? "slider range checkbox switch numeric value" : kind == "look" ? "search filter observation role screenshot" : ""
+            let aliases = kind.hasPrefix("connection") ? "integration slack notion google gmail drive sheets mcp"
+                : kind == "set_state" ? "slider range checkbox switch numeric value"
+                : kind == "look" ? "search filter observation role screenshot"
+                : kind == "annotate" ? "draw arrow highlight line ring callout mark label" : ""
             var searchable = [kind, aliases]
             searchable.append(contentsOf: spec?.keys ?? [])
             searchable.append(contentsOf: spec?.ops ?? [])
@@ -108,8 +115,8 @@ enum ActionContract {
         let kind = (action["do"] as? String ?? "").lowercased()
         if kind == "image" { return !sendsImage(action) }
         if kind == "tab" { return ["list", "look", "read", "switch"].contains(action["op"] as? String ?? "list") }
-        return ["images", "verify", "read", "look", "wait", "extract", "recall", "ask", "show", "point", "mark",
-                "scroll", "assert", "review", "think", "plan", "capabilities"].contains(kind)
+        return ["images", "verify", "read", "look", "wait", "extract", "recall", "ask", "show", "point", "mark", "annotate",
+                "scroll", "assert", "review", "think", "plan", "capabilities", "connections", "connection_tools"].contains(kind)
     }
 
     private static func isBool(_ value: Any?) -> Bool {
@@ -119,6 +126,55 @@ enum ActionContract {
     private static func isNumber(_ value: Any?) -> Bool {
         guard let n = value as? NSNumber else { return false }
         return CFGetTypeID(n) != CFBooleanGetTypeID() && n.doubleValue.isFinite
+    }
+
+    enum AnnotationShape: String, Sendable {
+        case arrow, highlight, line, ring, callout
+    }
+
+    private static func annotationProblem(_ action: [String: Any]) -> String? {
+        guard let marks = action["marks"] as? [[String: Any]], (1...8).contains(marks.count) else {
+            return "annotate needs an array of one to eight marks"
+        }
+        let allowed: Set<String> = ["shape", "label", "id", "x", "y", "w", "h", "to_id", "to_x", "to_y"]
+        func validID(_ raw: Any?) -> Bool {
+            guard let id = (raw as? String)?.lowercased(), let prefix = id.first, prefix == "w" || prefix == "e",
+                  let index = Int(id.dropFirst()), index >= 0 else { return false }
+            return id == "\(prefix)\(index)"
+        }
+        for mark in marks {
+            guard Set(mark.keys).isSubset(of: allowed), let raw = mark["shape"] as? String,
+                  let shape = AnnotationShape(rawValue: raw) else {
+                return "each mark needs shape arrow, highlight, line, ring or callout and documented arguments"
+            }
+            if let label = mark["label"], (label as? String).map({ !$0.isEmpty && $0.count <= 60 && !$0.contains(where: \.isNewline) }) != true {
+                return "an annotation label must be a single line of one to 60 characters"
+            }
+            if mark["id"] != nil {
+                guard validID(mark["id"]), ["x", "y", "w", "h"].allSatisfy({ mark[$0] == nil }) else {
+                    return "each mark needs either one current w-id or e-id, or x and y from the latest native screenshot"
+                }
+            } else {
+                guard isNumber(mark["x"]), isNumber(mark["y"]) else { return "each mark needs an id or numeric x and y" }
+                for key in ["w", "h"] where mark[key] != nil {
+                    guard isNumber(mark[key]), let size = mark[key] as? NSNumber, (2...2048).contains(size.doubleValue) else {
+                        return "mark width and height must be between 2 and 2048 screenshot pixels"
+                    }
+                }
+            }
+            let hasEnd = ["to_id", "to_x", "to_y"].contains { mark[$0] != nil }
+            if hasEnd {
+                guard [.arrow, .line].contains(shape) else { return "only arrow and line marks take a second endpoint" }
+                if mark["to_id"] != nil {
+                    guard validID(mark["to_id"]), mark["to_x"] == nil, mark["to_y"] == nil else {
+                        return "a second endpoint needs either to_id or numeric to_x and to_y"
+                    }
+                } else if !isNumber(mark["to_x"]) || !isNumber(mark["to_y"]) {
+                    return "a coordinate endpoint needs both numeric to_x and to_y"
+                }
+            }
+        }
+        return nil
     }
 
     static func browserTypeProblem(_ action: [String: Any], observedLabel: String?, requireLabel: Bool) -> String? {
@@ -159,6 +215,8 @@ enum ActionContract {
             }
         }
         switch kind {
+        case "annotate":
+            return annotationProblem(action)
         case "image", "snap":
             if action["send"] != nil, !isBool(action["send"]) { return "\(kind) send must be true or false" }
         case "scroll":
@@ -243,6 +301,23 @@ enum ActionContract {
             if let supersede = action["supersede"], !(supersede is [String]) { return "plan supersede must contain checklist ids" }
         case "capabilities":
             if let query = action["query"], !(query is String) { return "capabilities query must be text" }
+        case "connection_tools", "connection_call":
+            guard let connection = action["connection"] as? String, UUID(uuidString: connection) != nil else {
+                return "\(kind) needs a connection ID from connections"
+            }
+            if let rawQuery = action["query"], (rawQuery as? String).map({ $0.utf8.count <= 120 }) != true {
+                return "connection_tools query must be text up to 120 bytes"
+            }
+            if kind == "connection_call" {
+                if let step = action["step"], !(step is String) { return "connection_call step must be a checklist id" }
+                guard let tool = action["tool"] as? String,
+                      tool.range(of: #"^[A-Za-z0-9_.-]{1,128}$"#, options: .regularExpression) != nil,
+                      let args = action["arguments"] as? [String: Any],
+                      JSONSerialization.isValidJSONObject(args),
+                      let encoded = try? JSONSerialization.data(withJSONObject: args), encoded.count <= 4000 else {
+                    return "connection_call needs a discovered tool name and a JSON arguments object up to 4,000 bytes"
+                }
+            }
         case "verify":
             if let step = action["step"], !(step is String) { return "verify step must be a checklist id" }
             return verifyPredicate(action)
