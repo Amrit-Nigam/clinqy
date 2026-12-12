@@ -12,7 +12,7 @@ Clinqy is a macOS menu-bar assistant that uses your Mac the way you would. Press
 "message mom I'll be late"           "in the background, add a reminder to call Raj"
 ```
 
-> **On Windows?** Clinqy runs there too, with the same browser extension, settings and workflows. [**Download it for Windows**](https://clinqy.vercel.app/api/windows-download) and see [Setup on Windows](#setup-on-windows).
+> **On Windows?** Clinqy runs there too, with the same browser extension, settings and workflows. [**Download it for Windows**](https://clinqy.vercel.app/api/windows-download?asset=preferred) and see [Setup on Windows](#setup-on-windows).
 
 ## Setup guide
 
@@ -75,7 +75,9 @@ API keys go in the settings file (`clinqy settings` opens it); all the settings 
 
 While a task runs, Clinqy uses an IOKit `PreventUserIdleSystemSleep` assertion to keep the Mac awake. Foreground tasks also prevent idle display sleep. Overlapping tasks share reference-counted assertions; finishing, failing, stopping, or quitting releases the relevant leases. Queued tasks hold none. This prevents idle sleep, not manual locking, lid-close sleep, or shutdown.
 
-Mac releases use `MAC_VERSION` as the version source. `./make-dmg.sh` builds `dist/Clinqy.dmg` and a portable SHA-256 file; `./scripts/verify-mac-release.sh` checks the signed bundle and bundled extension. After committing and pushing release sources, maintainers run `./scripts/stage-mac-release.sh` on the signing Mac to upload a draft using the existing certificate. Merging into `main` runs Mac checks; only a successful main-branch check can publish a staged draft whose Mac sources match the merged commit. Windows stays the repository's latest release. The website, README and setup prompt use a stable Mac download endpoint that selects published Mac releases, so drafts and merge-time publishing do not break download links. No signing private key is uploaded to CI. Windows download buttons and setup commands resolve the latest published `windows-v` ZIP and installer independently; the site displays each platform’s published version. On Windows 0.3.1+, `clinqy update` upgrades in place. Windows 0.3.0 and older should reinstall the latest ZIP, keeping their data.
+Mac releases use `MAC_VERSION` as the version source. `./make-dmg.sh` builds `dist/Clinqy.dmg` and a portable SHA-256 file; `./scripts/verify-mac-release.sh` checks the signed bundle and bundled extension. After committing and pushing release sources, maintainers run `./scripts/stage-mac-release.sh` on the signing Mac to upload a draft using the existing certificate. Merging into `main` runs Mac checks; only a successful main-branch check can publish a staged draft whose Mac sources match the merged commit. Windows stays the repository's latest release. The website, README and setup prompt use a stable Mac download endpoint that selects published Mac releases, so drafts and merge-time publishing do not break download links. No signing private key is uploaded to CI.
+
+The Windows download button serves the EXE when the current release includes it, with the ZIP as a fallback. PowerShell installs and `clinqy update` use the ZIP. See the [Windows release instructions](windows/README.md#build-from-source) for the assets to publish together.
 
 ## Telegram tasks and attachments (Mac)
 
@@ -145,11 +147,15 @@ See [computer-use research and validation boundaries](docs/computer-use-research
 
 ## Setup on Windows
 
-Download, paste one prompt into your coding agent, done. It needs Windows 10 (1903 or later) or Windows 11, on x64, and no admin rights.
+Clinqy needs Windows 10 (1903 or later) or Windows 11 on x64, with the Microsoft WebView2 Runtime. You can install it without admin rights.
 
-**1. Download** **`Clinqy-windows-x64.zip`** from the [latest Windows download](https://clinqy.vercel.app/api/windows-download), unzip it and double-click **`Install Clinqy.bat`**. It installs Clinqy to `%LOCALAPPDATA%\Programs\Clinqy`, adds it to the Start menu, puts the `clinqy` command on your PATH and starts it. Open at login is off until you turn it on in settings (Dashboard → General). The app isn't code-signed yet, so if Windows SmartScreen warns you, click **More info → Run anyway**. If Microsoft Defender quarantines it, open Windows Security → Protection history, choose the Clinqy entry and allow it on your device. (You can skip this step: the prompt installs Clinqy too.)
+**1. [Download Clinqy for Windows](https://clinqy.vercel.app/api/windows-download?asset=preferred)** and run `Clinqy-windows-x64.exe`. If you get a ZIP, extract it and run **Install Clinqy.bat**. Clinqy is unsigned, so SmartScreen may show a warning.
 
-**2. Paste this into any AI you use** (Claude Code, Codex, agy, Cursor, Gemini CLI, Windsurf, or a chat with no terminal, which walks you through it). There's nothing to fill in. It uses the AI you already have, in this order: Claude Code, then Codex, then agy, then Ollama. It connects your coding agents, has Clinqy add its own browser extension, and checks everything. Want a particular AI? Change the first line to `claude`, `codex`, `agy`, `ollama` or `anthropic` (or `openai`, `gemini`, `openrouter`).
+**2. Follow guided setup.** Clinqy can test your model, connect detected coding agents, and use your mouse to load its browser extension. You can finish setup later. If you installed from the ZIP, run `clinqy setup` in a new terminal or use the optional prompt below.
+
+**3. Tap Ctrl+Alt** and ask something. Run `clinqy update` on 0.3.1 or newer. For older versions, use the download above. To remove the app, select **Uninstall Clinqy** from the Start menu or run `Uninstall Clinqy.bat` from the installation folder. The uninstaller keeps your data unless you run `uninstall.ps1 -Purge`.
+
+**Optional PowerShell setup.** Paste the prompt into your coding agent to install from the ZIP and run setup commands. To pick a model, set the first line to a provider such as `claude`, `codex` or `ollama`.
 
 ````text
 Model: auto
@@ -181,8 +187,6 @@ commands here, tell me to open PowerShell, give me one command at a time to past
    opens settings (AI and model, background tasks, all the keys), and any coding agent you connected needs a restart to
    see Clinqy's tools.
 ````
-
-**3. Tap Ctrl+Alt** and ask something.
 
 **Want every step, what you should see and fixes for common problems?** Read the [step-by-step Windows setup guide](windows/SETUP.md).
 

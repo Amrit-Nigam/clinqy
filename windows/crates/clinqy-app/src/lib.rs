@@ -5,6 +5,7 @@
 pub mod app;
 pub mod cli;
 pub mod ipc;
+pub mod installer_setup;
 pub mod mcp;
 pub mod onboard;
 pub mod recorder;

@@ -1,7 +1,6 @@
 # Set up Clinqy on Windows, step by step
 
-Download it, paste one prompt into the AI you already use, and you're done. This guide is the same setup written out
-in full, with what you should see at each step and what to do if something goes wrong.
+Run the installer and follow guided setup. This guide also covers the optional setup prompt and manual steps.
 
 **You need:** Windows 10 (1903 or later) or Windows 11 on x64, and Chrome, Edge or Brave. No admin rights.
 
@@ -9,29 +8,22 @@ in full, with what you should see at each step and what to do if something goes 
 
 ## 1. Download and install
 
-1. Open the [latest release](https://github.com/Amrit-Nigam/clinqy/releases/latest) and download
-   **`Clinqy-windows-x64.zip`**.
-2. Unzip it. Extract it fully rather than opening it inside the zip window.
-3. Double-click **`Install Clinqy.bat`**.
+1. [Download Clinqy for Windows](https://clinqy.vercel.app/api/windows-download?asset=preferred).
+2. Run **`Clinqy-windows-x64.exe`** and follow the wizard. If the installer reports missing WebView2, install it
+   from the Microsoft link in the wizard.
 
-If SmartScreen says it protected your PC, click **More info → Run anyway**. Clinqy isn't code-signed yet, so Windows
-doesn't recognise the publisher.
+If the current release serves a ZIP, extract it and run **Install Clinqy.bat**, then run `clinqy setup` in a new terminal.
 
-**You should see:**
+SmartScreen may show a warning because the installer is unsigned. The release provides a SHA-256 checksum for the download.
 
-```text
-Installing Clinqy
-  App: C:\Users\<you>\AppData\Local\Programs\Clinqy
-  Start menu: Clinqy
-  Command: clinqy (open a new terminal to use it)
+After you finish the wizard, Clinqy starts and opens **Clinqy setup**. You can approve a short model test and allow
+Clinqy to use your mouse and keyboard to load the browser extension. Setup will show which steps are ready and which
+need attention. Use **Retry** after signing in or making changes, or **Finish** to set up the rest later.
 
-Done. Press Ctrl+Alt to open Clinqy, or hold Ctrl+H to talk.
-```
+Clinqy is in the Start menu and on your desktop. The `clinqy` command is available in new terminals. You can reopen
+guided setup in PowerShell with `& "$env:LOCALAPPDATA\Programs\Clinqy\ClinqyApp.exe" --installer-setup`.
 
-Clinqy starts and its command bar opens. It's now in the Start menu, and `clinqy` works in any **new** terminal.
-Terminals that were already open don't know about it yet.
-
-## 2. Paste the setup prompt
+## 2. Optional agent-led setup
 
 Copy the prompt from the [main README](../README.md#setup-on-windows) or the [website](https://clinqy.vercel.app/#setup)
 into the AI you use: Claude Code, Codex, agy, Cursor, Gemini CLI, Windsurf, or a plain chat. There's nothing to fill in.
@@ -166,12 +158,11 @@ are kept. It won't start while a task is running. Restart any connected coding a
 
 `clinqy update --check` only looks. `UPDATE_CHECK=off` in the settings file stops the check at launch.
 
-**On 0.3.0 or older?** Those versions don't have `clinqy update`, so update once by hand: download the latest zip and
-double-click `Install Clinqy.bat`, or paste the setup prompt again.
+**On 0.3.0 or older?** Use the Windows download at the top of this guide to upgrade.
 
-**Uninstall:** double-click `Uninstall Clinqy.bat` in `%LOCALAPPDATA%\Programs\Clinqy`. This removes the app, its Start
-menu shortcut, PATH entry, login item and `clinqy://` links, and keeps your settings and data. To delete those too, run
-`uninstall.ps1 -Purge` from the same folder.
+**Uninstall:** select **Uninstall Clinqy** in the Start menu, or run `Uninstall Clinqy.bat` in
+`%LOCALAPPDATA%\Programs\Clinqy`. This removes Clinqy's shortcuts, PATH entry, login item, and `clinqy://` links while
+keeping your settings and data. To delete those too, run `uninstall.ps1 -Purge` from the install folder.
 
 ## How this guide was tested
 

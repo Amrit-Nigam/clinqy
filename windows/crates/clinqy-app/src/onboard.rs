@@ -119,6 +119,38 @@ pub async fn test(p: Provider) -> Result<Duration, String> {
     }
 }
 
+pub enum ModelCheck {
+    Ready(Duration),
+    NeedsSetup(String),
+    NoReply(String),
+}
+
+pub async fn check_model(provider: Provider) -> ModelCheck {
+    if let Err(action) = readiness(provider) {
+        return ModelCheck::NeedsSetup(action);
+    }
+    match test(provider).await {
+        Ok(elapsed) => ModelCheck::Ready(elapsed),
+        Err(error) => ModelCheck::NoReply(error),
+    }
+}
+
+pub async fn extension_connected() -> bool {
+    tokio::time::timeout(Duration::from_secs(3), crate::ipc::call("status", serde_json::json!({}), |_| {}))
+        .await.is_ok_and(|result| result.is_ok_and(|reply| reply["extension"] == true))
+}
+
+pub async fn wait_for_extension() -> bool {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if extension_connected().await {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }).await.is_ok()
+}
+
 fn first_line(s: &str) -> String {
     s.lines().find(|l| !l.trim().is_empty()).unwrap_or(s).chars().take(300).collect()
 }
@@ -242,21 +274,28 @@ pub fn installed_agents() -> Vec<&'static str> {
 }
 
 /// Adds Clinqy as an MCP server to one coding agent, keeping its other servers. Returns what was done.
-pub fn connect(agent: &str) -> Result<String, String> {
+pub async fn connect(agent: &str) -> Result<String, String> {
     let exe = clinqy_exe();
     let exe_s = exe.display().to_string();
     let home = clinqy_core::paths::home();
     match agent {
         "claude" | "claude-code" => {
             let cli = Provider::ClaudeCli.cli().ok_or("Claude Code isn't installed (winget install Anthropic.ClaudeCode)")?;
-            // `add` refuses a name that exists: replace it, so the path is always the current one.
-            let _ = run(&cli, &["mcp", "remove", "--scope", "user", "clinqy"]);
-            run(&cli, &["mcp", "add", "--scope", "user", "clinqy", "--", &exe_s, "mcp"])?;
+            if let Ok(existing) = run(&cli, &["mcp", "get", "clinqy"]).await {
+                let command = format!("Command: {exe_s}");
+                if existing.lines().any(|line| line.trim().eq_ignore_ascii_case(&command))
+                    && existing.lines().any(|line| line.trim() == "Args: mcp")
+                {
+                    return Ok("Claude Code: Clinqy is already connected".into());
+                }
+                return Err("Claude Code already has a Clinqy entry. Check its command with `claude mcp get clinqy`.".into());
+            }
+            run(&cli, &["mcp", "add", "--scope", "user", "clinqy", "--", &exe_s, "mcp"]).await?;
             Ok("Claude Code: added the clinqy MCP server for your user (all projects)".into())
         }
         "agy" | "antigravity" => {
             let cli = Provider::AgyCli.cli().ok_or("the Antigravity CLI (agy) isn't installed")?;
-            run(&cli, &["mcp", "add", "clinqy", &exe_s, "mcp"])?;
+            run(&cli, &["mcp", "add", "clinqy", &exe_s, "mcp"]).await?;
             Ok("agy: added the clinqy MCP server".into())
         }
         "cursor" => json_server(&home.join(".cursor").join("mcp.json"), &exe_s).map(|p| format!("Cursor: added clinqy to {}", p.display())),
@@ -264,19 +303,21 @@ pub fn connect(agent: &str) -> Result<String, String> {
         "windsurf" => json_server(&home.join(".codeium").join("windsurf").join("mcp_config.json"), &exe_s).map(|p| format!("Windsurf: added clinqy to {}", p.display())),
         "codex" => {
             let path = home.join(".codex").join("config.toml");
-            let text = std::fs::read_to_string(&path).unwrap_or_default();
-            let block = format!("[mcp_servers.clinqy]\ncommand = {:?}\nargs = [\"mcp\"]\n", exe_s);
-            let out = match text.find("[mcp_servers.clinqy]") {
-                // Replace the old block (up to the next table).
-                Some(i) => {
-                    let rest = &text[i + 1..];
-                    let end = rest.find("\n[").map(|j| i + 1 + j + 1).unwrap_or(text.len());
-                    format!("{}{}{}", &text[..i], block, &text[end..])
-                }
-                None => format!("{}{}{}", text, if text.is_empty() || text.ends_with('\n') { "\n" } else { "\n\n" }, block),
-            };
-            std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
-            std::fs::write(&path, out).map_err(|e| e.to_string())?;
+            let before = read_config(&path)?;
+            let mut doc = before.as_deref().unwrap_or("").parse::<toml_edit::Document>()
+                .map_err(|_| format!("{} contains invalid TOML. Fix it before connecting Clinqy.", path.display()))?;
+            let servers = doc.as_table_mut().entry("mcp_servers").or_insert(toml_edit::table())
+                .as_table_like_mut().ok_or("Codex's mcp_servers setting is not a table.")?;
+            if servers.get("clinqy").is_none() {
+                servers.insert("clinqy", toml_edit::table());
+            }
+            let server = servers.get_mut("clinqy").and_then(toml_edit::Item::as_table_like_mut)
+                .ok_or("Codex's Clinqy MCP entry is not a table.")?;
+            let mut args = toml_edit::Array::new();
+            args.push("mcp");
+            server.insert("command", toml_edit::value(exe_s));
+            server.insert("args", toml_edit::value(args));
+            replace_config(&path, before.as_deref(), &doc.to_string())?;
             Ok(format!("Codex: added clinqy to {}", path.display()))
         }
         other => Err(format!("I don't know the agent {other:?}; use one of: {}", AGENTS.join(", "))),
@@ -285,29 +326,81 @@ pub fn connect(agent: &str) -> Result<String, String> {
 
 /// `{"mcpServers": {"clinqy": {...}}}` in a JSON config, keeping everything else.
 fn json_server(path: &std::path::Path, exe: &str) -> Result<PathBuf, String> {
-    let mut v: serde_json::Value = std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| serde_json::json!({}));
-    if !v.is_object() {
-        return Err(format!("{} isn't a JSON object; fix it by hand", path.display()));
-    }
-    if !v["mcpServers"].is_object() {
-        v["mcpServers"] = serde_json::json!({});
-    }
-    v["mcpServers"]["clinqy"] = serde_json::json!({"command": exe, "args": ["mcp"]});
-    std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
-    std::fs::write(path, serde_json::to_string_pretty(&v).unwrap()).map_err(|e| e.to_string())?;
+    use serde_json::{json, Value};
+    let before = read_config(path)?;
+    let mut config: Value = serde_json::from_str(before.as_deref().unwrap_or("{}"))
+        .map_err(|_| format!("{} contains invalid JSON. Fix it before connecting Clinqy.", path.display()))?;
+    let root = config.as_object_mut().ok_or("The agent settings must be a JSON object.")?;
+    let servers = root.entry("mcpServers").or_insert_with(|| json!({})).as_object_mut()
+        .ok_or("The agent's mcpServers setting is not an object.")?;
+    let server = servers.entry("clinqy").or_insert_with(|| json!({})).as_object_mut()
+        .ok_or("The agent's Clinqy MCP entry is not an object.")?;
+    server.insert("command".into(), json!(exe));
+    server.insert("args".into(), json!(["mcp"]));
+    replace_config(path, before.as_deref(), &serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?)?;
     Ok(path.to_path_buf())
 }
 
-fn run(cli: &clinqy_core::provider::CliCommand, args: &[&str]) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    let out = std::process::Command::new(&cli.program)
+fn read_config(path: &std::path::Path) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("Could not read {}: {e}", path.display())),
+    }
+}
+
+fn replace_config(path: &std::path::Path, before: Option<&str>, text: &str) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{MoveFileW, ReplaceFileW, REPLACE_FILE_FLAGS};
+
+    if before == Some(text) {
+        return Ok(());
+    }
+    let parent = path.parent().ok_or("The settings file has no parent directory.")?;
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let temp = parent.join(format!(".clinqy-{}.tmp", uuid::Uuid::new_v4()));
+    let result = (|| {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp).map_err(|e| e.to_string())?;
+        file.write_all(text.as_bytes()).and_then(|()| file.sync_all()).map_err(|e| e.to_string())?;
+        drop(file);
+        if read_config(path)?.as_deref() != before {
+            return Err(format!("{} changed while Clinqy was reading it. Try again.", path.display()));
+        }
+        let path_wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let temp_wide: Vec<u16> = temp.as_os_str().encode_wide().chain([0]).collect();
+        let target = PCWSTR(path_wide.as_ptr());
+        let source = PCWSTR(temp_wide.as_ptr());
+        // The replacement preserves the existing config's Windows permissions.
+        let replaced = unsafe {
+            if before.is_some() {
+                ReplaceFileW(target, source, PCWSTR::null(), REPLACE_FILE_FLAGS(0), None, None)
+            } else {
+                MoveFileW(source, target)
+            }
+        };
+        replaced.map_err(|e| format!("Could not update {}: {e}", path.display()))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
+async fn run(cli: &clinqy_core::provider::CliCommand, args: &[&str]) -> Result<String, String> {
+    let mut command = tokio::process::Command::new(&cli.program);
+    command
         .args(&cli.prefix)
         .args(args)
         .creation_flags(clinqy_core::session::CREATE_NO_WINDOW)
-        .output()
+        .kill_on_drop(true)
+        .stdin(std::process::Stdio::null());
+    let out = tokio::time::timeout(Duration::from_secs(20), command.output()).await
+        .map_err(|_| "The coding agent did not respond. Open it and check whether it is ready.".to_string())?
         .map_err(|e| e.to_string())?;
     if out.status.success() {
-        Ok(())
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
         let err = String::from_utf8_lossy(&out.stderr);
         let msg = if err.trim().is_empty() { String::from_utf8_lossy(&out.stdout).into_owned() } else { err.into_owned() };

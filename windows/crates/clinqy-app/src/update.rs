@@ -101,15 +101,17 @@ fn install(release: &Release, rt: &tokio::runtime::Runtime) -> Result<()> {
         let unpacked = temp.join("x");
         verify_and_unpack(&zip, &unpacked, &release.sha256)?;
         println!("Installing…");
-        let ok = powershell().arg("-File").arg(unpacked.join("install.ps1")).arg("-NoStart").status()?.success();
-        if !ok {
-            return Err(anyhow!("the installer failed"));
+        let status = powershell().arg("-File").arg(unpacked.join("install.ps1")).arg("-NoStart").status()?;
+        match status.code() {
+            Some(0) => Ok(()),
+            Some(10) => Err(anyhow!("Clinqy is working on a task. Run the update again when it finishes.")),
+            _ => Err(anyhow!("the installer failed")),
         }
-        Ok(())
     })();
     let _ = std::fs::remove_dir_all(&temp);
-    // The installer stops the app before it can fail, so start it whichever way that went.
-    let _ = crate::ipc::start_detached(&install_dir()?.join("ClinqyApp.exe"), true);
+    if result.is_ok() {
+        let _ = crate::ipc::start_detached(&install_dir()?.join("ClinqyApp.exe"), true);
+    }
     result
 }
 

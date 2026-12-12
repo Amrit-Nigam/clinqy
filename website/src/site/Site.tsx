@@ -15,14 +15,14 @@ const GITHUB = 'https://github.com/Amrit-Nigam/clinqy'
 // Resolves the newest published Mac release independently of Windows' "latest" release.
 const MAC_DMG = '/api/mac-download'
 // Each platform resolves its own latest published assets, regardless of GitHub's global Latest flag.
-const WIN_ZIP = '/api/windows-download'
+const WIN_DOWNLOAD = '/api/windows-download?asset=preferred'
 const WIN_INSTALL = `& ([scriptblock]::Create((irm 'https://clinqy.vercel.app/api/windows-download?asset=installer'))) -Url 'https://clinqy.vercel.app/api/windows-download'`
 
 type Platform = 'mac' | 'windows'
 const detected: Platform = /Windows/i.test(navigator.userAgent) ? 'windows' : 'mac'
 const DOWNLOAD: Record<Platform, { href: string; label: string }> = {
   mac: { href: MAC_DMG, label: 'Download for Mac' },
-  windows: { href: WIN_ZIP, label: 'Download for Windows' },
+  windows: { href: WIN_DOWNLOAD, label: 'Download for Windows' },
 }
 const other = (p: Platform): Platform => (p === 'mac' ? 'windows' : 'mac')
 
@@ -115,7 +115,8 @@ export function Site({ live, onReplay }: { live: boolean; onReplay: () => void }
   useEffect(() => {
     const controller = new AbortController()
     for (const p of ['mac', 'windows'] as const) {
-      fetch(`/api/${p}-download?format=json`, { signal: controller.signal })
+      const endpoint = p === 'windows' ? `${WIN_DOWNLOAD}&format=json` : `${MAC_DMG}?format=json`
+      fetch(endpoint, { signal: controller.signal })
         .then(response => response.ok ? response.json() : null)
         .then(release => {
           if (release?.platform === p && /^\d+\.\d+\.\d+$/.test(release.version)) {
@@ -424,15 +425,15 @@ export function Site({ live, onReplay }: { live: boolean; onReplay: () => void }
                   <li>
                     <h3>Download</h3>
                     <p>
-                      Unzip it and double-click <code>Install Clinqy.bat</code>. No admin rights needed. If SmartScreen warns you, click
-                      More info → Run anyway. (You can skip this: the prompt installs Clinqy too.)
+                      Run the EXE to install and open guided setup. If you get a ZIP, extract it and run <code>Install Clinqy.bat</code>.
+                      No admin rights needed. Clinqy is unsigned, so Windows SmartScreen may show a warning.
                     </p>
-                    <p>Already on Windows 0.3.1 or newer? Run <code>clinqy update</code>. On 0.3.0 or older, reinstall from the ZIP; your settings, memory and history stay in place.</p>
+                    <p>On Clinqy 0.3.1 or newer, run <code>clinqy update</code> to upgrade. For older versions, use the download below. Your settings, memory and history stay in place.</p>
                     <p>The Windows update keeps music-playing browser tabs open, reports browser tasks correctly, and rechecks pages before acting. Windows currently runs one task at a time.</p>
                     <div className="step-cta">{download('windows', true)}</div>
                   </li>
                   <li>
-                    <h3>Paste one prompt into any AI you use</h3>
+                    <h3>Optional setup prompt</h3>
                     <p>
                       Claude Code, Codex, agy, Cursor, Gemini CLI, Windsurf, or even a chat. Nothing to fill in: it uses the AI you already
                       have (Claude Code, then Codex, then agy, then Ollama), connects your coding agents and adds the browser extension. It

@@ -78,6 +78,24 @@ pub fn main(args: Vec<String>) -> i32 {
     let cmd = args.first().map(|s| s.trim_start_matches('-').to_string()).unwrap_or_else(|| "help".into());
     let rest: Vec<String> = args.iter().skip(1).cloned().collect();
     match cmd.as_str() {
+        "__installer-stop" => rt().block_on(async {
+            let call = ipc::call("installer-stop", json!({"interrupt": rest.iter().any(|a| a == "--interrupt")}), |_| {});
+            match tokio::time::timeout(std::time::Duration::from_secs(5), call).await {
+                Ok(Ok(reply)) if reply["event"] == "ok" => 0,
+                Ok(Ok(reply)) if reply["event"] == "busy" => 10,
+                Ok(Ok(reply)) if reply["error"] == "unknown command installer-stop" => {
+                    let status = ipc::call("status", json!({}), |_| {});
+                    match tokio::time::timeout(std::time::Duration::from_secs(5), status).await {
+                        Ok(Ok(reply)) if reply["snapshot"]["running"] == false => 13,
+                        Ok(Ok(reply)) if reply["snapshot"]["running"] == true => {
+                            if rest.iter().any(|arg| arg == "--interrupt") { 13 } else { 10 }
+                        }
+                        _ => 2,
+                    }
+                }
+                _ => 2,
+            }
+        }),
         "run" => run(&rest),
         "qa" => qa(&rest),
         "workflow" => {
@@ -526,7 +544,7 @@ fn connect_cmd(rest: &[String]) -> i32 {
         }
     }
     for agent in names {
-        match onboard::connect(&agent) {
+        match rt().block_on(onboard::connect(&agent)) {
             Ok(done) => println!("✓ {done}"),
             Err(e) => {
                 println!("✗ {agent}: {e}");
@@ -549,23 +567,19 @@ fn extension_install(browser: Option<&str>) -> i32 {
     };
     let page = name.split(' ').next_back().unwrap_or("").to_lowercase();
     let page = format!("{page}://extensions");
-    let connected = || rt().block_on(async { ipc::call("status", json!({}), |_| {}).await.ok().and_then(|v| v["extension"].as_bool()).unwrap_or(false) });
     let code = rt().block_on(async { ipc::ensure_app().await.map(|_| 0).unwrap_or(2) });
     if code != 0 {
         return fail("couldn't start Clinqy");
     }
-    if connected() {
+    if rt().block_on(crate::onboard::extension_connected()) {
         println!("✓ The browser extension is already connected.");
         return 0;
     }
     println!("Clinqy is adding its extension to {name} (folder {})…", dir.display());
     let r = stream("run", json!({"text": task}), true);
-    for _ in 0..20 {
-        if connected() {
-            println!("✓ The browser extension is connected.");
-            return 0;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(500));
+    if rt().block_on(crate::onboard::wait_for_extension()) {
+        println!("✓ The browser extension is connected.");
+        return 0;
     }
     println!("✗ The extension didn't connect{}. Do it by hand: open {page}, turn on Developer mode, click Load unpacked and pick {}", if r == 0 { " yet" } else { "" }, dir.display());
     1
@@ -596,18 +610,16 @@ fn setup_cmd(rest: &[String]) -> i32 {
             None => return fail(&format!("I don't know the model {model:?}. Choices: auto, {}", onboard::MODELS.iter().map(|m| m.0).collect::<Vec<_>>().join(", "))),
         }
     };
-    match onboard::readiness(p) {
-        Err(fix) => {
+    match rt().block_on(onboard::check_model(p)) {
+        onboard::ModelCheck::NeedsSetup(fix) => {
             println!("  ✗ {}: not ready", onboard::short_name(p));
             needs.push(fix);
         }
-        Ok(_) => match rt().block_on(onboard::test(p)) {
-            Ok(t) => println!("  ✓ {} works, model {} ({:.1} s)", onboard::short_name(p), onboard::model_label(p), t.as_secs_f64()),
-            Err(e) => {
-                println!("  ✗ {} didn't answer: {e}", onboard::short_name(p));
-                needs.push(format!("Run `{}` once in a new terminal and log in, then run: clinqy model test", onboard::short_name(p)));
-            }
-        },
+        onboard::ModelCheck::Ready(t) => println!("  ✓ {} works, model {} ({:.1} s)", onboard::short_name(p), onboard::model_label(p), t.as_secs_f64()),
+        onboard::ModelCheck::NoReply(e) => {
+            println!("  ✗ {} didn't answer: {e}", onboard::short_name(p));
+            needs.push(format!("Run `{}` once in a new terminal and log in, then run: clinqy model test", onboard::short_name(p)));
+        }
     }
 
     if connect != "none" {
@@ -617,7 +629,7 @@ fn setup_cmd(rest: &[String]) -> i32 {
             println!("  none found");
         }
         for agent in names {
-            match onboard::connect(&agent) {
+            match rt().block_on(onboard::connect(&agent)) {
                 Ok(done) => println!("  ✓ {done}"),
                 Err(e) => {
                     println!("  ✗ {agent}: {e}");
@@ -627,9 +639,8 @@ fn setup_cmd(rest: &[String]) -> i32 {
         }
     }
 
-    let connected = || rt().block_on(async { ipc::call("status", json!({}), |_| {}).await.ok().and_then(|v| v["extension"].as_bool()).unwrap_or(false) });
     println!("Browser extension");
-    if connected() {
+    if rt().block_on(onboard::extension_connected()) {
         println!("  ✓ connected");
     } else if rest.iter().any(|a| a == "--no-extension") {
         needs.push("Add the browser extension: run clinqy extension install".to_string());

@@ -198,6 +198,7 @@ pub struct Agent {
     added: Mutex<Vec<String>>,
     answer_waiter: Mutex<Option<oneshot::Sender<Option<String>>>>,
     review_waiter: Mutex<Option<oneshot::Sender<ReviewAnswer>>>,
+    shutdown_reserved: Mutex<bool>,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     pub context: Mutex<Context>,
     /// The sticky Dry run toggle from the command bar.
@@ -275,6 +276,7 @@ impl Agent {
             added: Mutex::new(vec![]),
             answer_waiter: Mutex::new(None),
             review_waiter: Mutex::new(None),
+            shutdown_reserved: Mutex::new(false),
             task: Mutex::new(None),
             context: Mutex::new(Context::default()),
             dry_run: AtomicBool::new(false),
@@ -329,6 +331,25 @@ impl Agent {
 
     pub fn is_running(&self) -> bool {
         matches!(self.ui.lock().phase, Phase::Thinking | Phase::Acting | Phase::Waiting)
+    }
+
+    /// Reserves shutdown against new tasks. The caller may stop an active task only with explicit permission.
+    pub fn reserve_shutdown(&self, interrupt: bool) -> bool {
+        let mut reserved = self.shutdown_reserved.lock();
+        if !interrupt && self.is_running() {
+            return false;
+        }
+        *reserved = true;
+        true
+    }
+
+    fn admit_task(&self) -> Option<parking_lot::MutexGuard<'_, bool>> {
+        // Keep the guard through publishing the running phase and storing the task handle.
+        let reserved = self.shutdown_reserved.lock();
+        if *reserved || self.is_running() {
+            return None;
+        }
+        Some(reserved)
     }
 
     pub fn phase(&self) -> Phase {
@@ -542,13 +563,27 @@ impl Agent {
     }
 
     /// Submits a request. Saved workflows that do exactly this replay with no model.
-    pub fn submit(self: &Arc<Self>, raw: &str, opts: RunOptions) {
+    pub fn submit(self: &Arc<Self>, raw: &str, opts: RunOptions) -> bool {
+        let Some(_admission) = self.admit_task() else { return false };
+        self.submit_admitted(raw, opts)
+    }
+
+    /// Takes a due request only after admission so shutdown leaves it queued for the next launch.
+    pub fn run_due_schedule(self: &Arc<Self>) -> bool {
+        let Some(_admission) = self.admit_task() else { return false };
+        let Some(item) = crate::scheduler::take_due() else { return false };
+        crate::log::write(&format!("scheduled run: {}", item.request));
+        self.submit_admitted(&item.request, RunOptions::default());
+        true
+    }
+
+    fn submit_admitted(self: &Arc<Self>, raw: &str, opts: RunOptions) -> bool {
         if !opts.auto {
             self.auto_continues.store(0, Ordering::Relaxed);
         }
         let mut request = raw.trim().to_string();
-        if request.is_empty() || self.is_running() {
-            return;
+        if request.is_empty() {
+            return false;
         }
         let mut dry = opts.dry || self.dry_run.load(Ordering::Relaxed);
         let re = regex::Regex::new(r"(?i)^\(?(dry[ -]?run|rehearse|practice run)\)?[:,\s-]+").unwrap();
@@ -561,7 +596,7 @@ impl Agent {
         let continuing = self.context.lock().continuation.is_some() && self.last_background.load(Ordering::SeqCst);
         let background = crate::background::choice(&mut request).or(opts.background).or(continuing.then_some(true)).unwrap_or_else(crate::background::always) && !dry;
         if request.is_empty() {
-            return;
+            return false;
         }
         self.next_background.store(background, Ordering::SeqCst);
         // "continue", "also make the answers": builds on the last task.
@@ -601,6 +636,7 @@ impl Agent {
             *me.context.lock() = Context::default();
         });
         *self.task.lock() = Some(handle);
+        true
     }
 
     fn workflow_first(&self, request: &str) -> Option<crate::workflow::RouteMatch> {
@@ -620,9 +656,7 @@ impl Agent {
 
     /// Replays a saved workflow by name.
     pub fn run_workflow(self: &Arc<Self>, name: &str, params: std::collections::HashMap<String, String>) -> bool {
-        if self.is_running() {
-            return false;
-        }
+        let Some(_admission) = self.admit_task() else { return false };
         let Some(wf) = crate::workflow::workflows().named(name) else { return false };
         let mut all = wf.defaults.clone().unwrap_or_default();
         all.extend(params);
@@ -646,8 +680,8 @@ impl Agent {
         model: Option<String>,
         provider: Option<Provider>,
         out: PathBuf,
-    ) {
-        if self.is_running() {
+    ) -> bool {
+        let Some(_admission) = self.admit_task() else {
             write_report(
                 &QaReport {
                     name: name.into(),
@@ -656,12 +690,12 @@ impl Agent {
                     duration_ms: 0,
                     steps: vec![],
                     checks: vec![],
-                    message: "Clinqy is busy with another task".into(),
+                    message: "Clinqy is busy or shutting down".into(),
                 },
                 &out,
             );
-            return;
-        }
+            return false;
+        };
         self.prepare(&format!("QA: {name}"), true, false, Some(name.to_string()));
         self.buddy.set_qa(true);
         let me = self.clone();
@@ -715,10 +749,12 @@ impl Agent {
             me.current.lock().qa = None;
         });
         *self.task.lock() = Some(handle);
+        true
     }
 
     /// Resets per-run state; shared by requests, workflow replays and QA runs.
     fn prepare(self: &Arc<Self>, request: &str, test: bool, dry: bool, qa: Option<String>) {
+        debug_assert!(self.shutdown_reserved.is_locked());
         let ctx = self.context.lock().clone();
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         {

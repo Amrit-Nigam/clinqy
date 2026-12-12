@@ -10,8 +10,8 @@ use clinqy_windows::island::{Island as NativeIsland, IslandState};
 use serde_json::Value;
 use tao::dpi::{LogicalSize, PhysicalPosition};
 use tao::event_loop::{EventLoop, EventLoopProxy};
-use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
-use tao::window::{Window, WindowBuilder};
+use tao::platform::windows::{IconExtWindows, WindowBuilderExtWindows, WindowExtWindows};
+use tao::window::{Icon, Window, WindowBuilder};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -105,6 +105,7 @@ impl Dashboard {
     pub fn new(event_loop: &EventLoop<UserEvent>, proxy: EventLoopProxy<UserEvent>) -> anyhow::Result<Dashboard> {
         let window = WindowBuilder::new()
             .with_title("Clinqy")
+            .with_window_icon(Icon::from_resource(1, None).ok())
             .with_visible(false)
             .with_resizable(true)
             .with_inner_size(LogicalSize::new(1000.0, 700.0))
