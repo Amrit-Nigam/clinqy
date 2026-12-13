@@ -1,7 +1,7 @@
 // Runs inside web pages (in the extension's isolated world). Installed by background.js before each command;
 // all page-side logic lives here so helpers are available to every command.
 (() => {
-  const HELPER_VERSION = 14;
+  const HELPER_VERSION = 16;
   const waits = new Set();
   function cancelWaits() { for (const cancel of [...waits]) cancel(); }
   if (window.__clinqy?.protocolVersion === 7 && window.__clinqy?.version === HELPER_VERSION) return;
@@ -597,6 +597,171 @@ function target(index) {
   const current = el && el.isConnected && describe(el);
   if (current && sig && nodeIdentity(el, current) === sig.identity) return el;
   throw new Error("element w" + index + " is stale (the page changed); take a new look");
+}
+
+// Draw in the document containing the observed nodes: the browser then clips and moves embedded
+// frames itself. Keep the original DOM object and semantic identity across later snapshots.
+const annotations = new Map();
+let annotationHost, annotationCanvas, annotationTimer, annotationFrame, annotationCaptureTimer, annotationCaptureHidden = false;
+
+function annotationAnchor(index) {
+  const node = target(index);
+  return { node, identity: window.__clinqySigs[index].identity };
+}
+
+function annotationRect(anchor) {
+  const { node } = anchor;
+  const described = node.isConnected && describe(node);
+  if (!described || nodeIdentity(node, described) !== anchor.identity) return undefined;
+  const r = node.getBoundingClientRect();
+  let left = Math.max(r.left, 0), top = Math.max(r.top, 0);
+  let right = Math.min(r.right, innerWidth), bottom = Math.min(r.bottom, innerHeight);
+  for (let el = node; el && el !== document.documentElement; el = el.parentElement || el.getRootNode().host) {
+    const style = getComputedStyle(el);
+    if (style.visibility === "hidden" || style.display === "none" || Number(style.opacity) <= 0.05) return null;
+    if (el === node || el === document.scrollingElement || ![style.overflowX, style.overflowY].some(v => /^(auto|scroll|hidden|clip)$/.test(v))) continue;
+    const box = el.getBoundingClientRect();
+    const sx = box.width / (el.offsetWidth || box.width || 1), sy = box.height / (el.offsetHeight || box.height || 1);
+    const x = box.left + el.clientLeft * sx, y = box.top + el.clientTop * sy;
+    if (style.overflowX !== "visible") { left = Math.max(left, x); right = Math.min(right, x + el.clientWidth * sx); }
+    if (style.overflowY !== "visible") { top = Math.max(top, y); bottom = Math.min(bottom, y + el.clientHeight * sy); }
+  }
+  return right - left > 1 && bottom - top > 1 ? { left, top, right, bottom } : null;
+}
+
+function prepareAnnotations(marks) {
+  return marks.map(({ index, endIndex, shape, label }) => {
+    const from = annotationAnchor(index), to = endIndex == null ? null : annotationAnchor(endIndex);
+    if (!annotationRect(from) || (to && !annotationRect(to))) throw new Error("an annotation target is outside the visible page; scroll into view and look again");
+    return { from, to, shape, label };
+  });
+}
+
+function annotationPaint() {
+  const now = Date.now();
+  const visible = [];
+  for (const [id, batch] of annotations) {
+    if (now >= batch.until || batch.url !== location.href) { annotations.delete(id); continue; }
+    batch.marks = batch.marks.filter(mark => {
+      const from = annotationRect(mark.from), to = mark.to ? annotationRect(mark.to) : null;
+      if (from === undefined || to === undefined) return false;
+      if (from && (!mark.to || to)) visible.push({ ...mark, from, to });
+      return true;
+    });
+    if (!batch.marks.length) annotations.delete(id);
+  }
+  if (!annotations.size) { stopAnnotations(); return; }
+  if (!annotationHost?.isConnected) { stopAnnotations(); return; }
+  const scale = Math.min(2, devicePixelRatio || 1), w = innerWidth, h = innerHeight;
+  if (annotationCanvas.width !== Math.round(w * scale) || annotationCanvas.height !== Math.round(h * scale)) {
+    annotationCanvas.width = Math.round(w * scale); annotationCanvas.height = Math.round(h * scale);
+  }
+  const ctx = annotationCanvas.getContext("2d");
+  ctx.setTransform(scale, 0, 0, scale, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  ctx.font = "600 13px system-ui"; ctx.textBaseline = "middle";
+  ctx.lineCap = "round"; ctx.lineJoin = "round"; ctx.lineWidth = 3;
+  const labels = [];
+  visible.forEach(({ from, to, shape, label, color }) => {
+    const { left, top, right, bottom } = from;
+    const x = (left + right) / 2, y = (top + bottom) / 2;
+    const accent = ["#2386ff", "#0b9d74", "#8b57ef", "#d45735"][color];
+    ctx.strokeStyle = accent;
+    ctx.shadowColor = "#071b35aa"; ctx.shadowBlur = 3;
+    if (shape === "ring" || shape === "callout" || shape === "highlight") {
+      ctx.beginPath();
+      if (shape === "highlight") {
+        ctx.roundRect(left - 3, top - 3, right - left + 6, bottom - top + 6, 5);
+        ctx.fillStyle = accent + "33"; ctx.fill();
+      } else ctx.ellipse(x, y, (right - left) / 2 + 6, (bottom - top) / 2 + 5, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    let lx = left, ly = top - 30;
+    if (["arrow", "callout", "line"].includes(shape)) {
+      const side = x < w / 2 ? 1 : -1;
+      const tipX = to ? (to.left + to.right) / 2 : side > 0 ? right + 4 : left - 4;
+      const tipY = to ? (to.top + to.bottom) / 2 : y;
+      let tailX = to ? x : Math.min(w - 9, Math.max(9, tipX + 68 * side));
+      let tailY = to ? y : y + (y > 65 ? -49 : 49);
+      let endX = tipX, endY = tipY;
+      if (!to && shape === "line") { tailX = left; endX = right; tailY = endY = bottom + 3; }
+      ctx.beginPath(); ctx.moveTo(tailX, tailY); ctx.lineTo(endX, endY);
+      if (shape !== "line") {
+        const angle = Math.atan2(endY - tailY, endX - tailX);
+        for (const delta of [-0.55, 0.55]) {
+          ctx.moveTo(endX, endY); ctx.lineTo(endX - 12 * Math.cos(angle + delta), endY - 12 * Math.sin(angle + delta));
+        }
+      }
+      ctx.stroke(); lx = tailX; ly = tailY - 28;
+    }
+    if (!label) return;
+    ctx.shadowBlur = 0;
+    const width = Math.min(Math.max(1, w - 12), ctx.measureText(label).width + 14);
+    const labelX = Math.max(4, Math.min(w - width - 4, lx));
+    const clampY = y => Math.max(4, Math.min(h - 26, y));
+    const labelY = [ly < 4 && top < 36 ? bottom + 8 : ly, bottom + 8, ly - 27, bottom + 35, ly - 54]
+      .map(clampY).find(y => !labels.some(other => labelX < other.x + other.width + 3 && labelX + width + 3 > other.x &&
+        y < other.y + 26 && y + 26 > other.y)) ?? clampY(ly);
+    labels.push({ x: labelX, y: labelY, width });
+    ctx.fillStyle = "#12263f"; ctx.beginPath(); ctx.roundRect(labelX, labelY, width, 23, 5); ctx.fill();
+    ctx.fillStyle = "#fff"; ctx.fillText(label, labelX + 7, labelY + 12, Math.max(1, width - 14));
+  });
+}
+
+function scheduleAnnotationPaint() {
+  if (annotationFrame == null) annotationFrame = requestAnimationFrame(() => { annotationFrame = null; annotationPaint(); });
+}
+
+function stopAnnotations() {
+  annotations.clear();
+  clearInterval(annotationTimer); annotationTimer = null;
+  if (annotationFrame != null) cancelAnimationFrame(annotationFrame);
+  annotationFrame = null;
+  annotationHost?.remove(); annotationHost = annotationCanvas = null;
+  for (const event of ["scroll", "resize"]) removeEventListener(event, scheduleAnnotationPaint, true);
+  removeEventListener("pagehide", stopAnnotations);
+}
+
+function drawAnnotations(id, marks) {
+  const resolved = prepareAnnotations(marks).map((mark, index) => ({ ...mark, color: index % 4 }));
+  while (annotations.size >= 3) annotations.delete(annotations.keys().next().value);
+  annotations.set(id, { marks: resolved, until: Date.now() + 20000, url: location.href });
+  if (!annotationHost) {
+    annotationHost = document.createElement("div");
+    annotationHost.setAttribute("data-clinqy-overlay", "");
+    annotationHost.setAttribute("aria-hidden", "true");
+    annotationHost.style.cssText = "all:initial!important;position:fixed!important;inset:0!important;margin:0!important;border:0!important;padding:0!important;overflow:hidden!important;z-index:2147483647!important;pointer-events:none!important";
+    annotationCanvas = document.createElement("canvas");
+    annotationCanvas.style.cssText = "display:block;width:100%;height:100%;pointer-events:none";
+    annotationHost.attachShadow({ mode: "closed" }).append(annotationCanvas);
+    document.documentElement.append(annotationHost);
+    // A native HTML dialog is already in the top layer. A manual popover paints above it
+    // without taking focus, closing it, or blocking page input.
+    if (typeof annotationHost.showPopover === "function") {
+      annotationHost.popover = "manual";
+      try { annotationHost.showPopover(); } catch { annotationHost.removeAttribute("popover"); }
+    }
+    for (const event of ["scroll", "resize"]) addEventListener(event, scheduleAnnotationPaint, { capture: true, passive: true });
+    addEventListener("pagehide", stopAnnotations);
+    // Scroll in a closed shadow root and layout changes need not generate a window event.
+    annotationTimer = setInterval(annotationPaint, 100);
+  }
+  setAnnotationCaptureHidden(annotationCaptureHidden);
+  annotationPaint();
+  return { shown: resolved.length };
+}
+
+function dropAnnotations(id) {
+  annotations.delete(id);
+  annotationPaint();
+}
+
+function setAnnotationCaptureHidden(hidden) {
+  clearTimeout(annotationCaptureTimer);
+  annotationCaptureHidden = !!hidden;
+  annotationHost?.style.setProperty("visibility", hidden ? "hidden" : "visible", "important");
+  if (hidden) annotationCaptureTimer = setTimeout(() => setAnnotationCaptureHidden(false), 8000);
+  return { hidden: annotationCaptureHidden };
 }
 
 function coordinateGuard(x,y) {
@@ -1278,6 +1443,15 @@ function readText() {
   }
   // The selected text plus where its links go: "Apply here" alone loses the application URL the user meant.
   function selection() {
+    // A control owns its selection even when the page still has an older range.
+    // Avoid exposing password, one-time-code and payment fields via getSelection.
+    const active = deepActive();
+    if (active?.matches("input, textarea")) {
+      if (active.type === "password" || /(?:password|one-time-code|cc-)/i.test(active.autocomplete)) return "";
+      const start = active.selectionStart, end = active.selectionEnd;
+      if (start == null || end == null || end <= start) return "";
+      return active.value.slice(start, Math.min(end, start + 8000));
+    }
     const sel = window.getSelection();
     const text = String(sel || "").slice(0, 8000);
     if (!text.trim() || !sel.rangeCount) return text;
@@ -1391,7 +1565,8 @@ function readText() {
   }
   function waitText(want,gone,ms) { return waitCondition({kind:"text",text:want,gone},ms); }
 
-  window.__clinqy = { version: HELPER_VERSION, dispose: () => { candidateObserver.disconnect(); cancelWaits(); watchUser(false); }, protocolVersion: 7, documentID, validate, invoke, check: () => ({ ok: true }),
+  window.__clinqy = { version: HELPER_VERSION, dispose: () => { candidateObserver.disconnect(); cancelWaits(); watchUser(false); stopAnnotations(); }, protocolVersion: 7, documentID, validate, invoke, check: () => ({ ok: true }),
+    checkAnnotations: marks => ({ count: prepareAnnotations(marks).length }), drawAnnotations, dropAnnotations, setAnnotationCaptureHidden,
     focusStatus: () => ({ documentID, hasFocus: document.hasFocus(), frame: /^(IFRAME|FRAME)$/.test((deepActive() || {}).tagName || "") }),
     frameBoxes, snapshot, coordinateGuard, locate, alive, activityPoint, focusFor, activeOption, markUpload, markFileInput, fileReadback, click, clickOption, focus, fill, setRange, findOption, chosen, upload, fileInputCount, review, readText, tables, images, isActive, value, values, activeValue, fillActive, prepare, state, receiptArm, receiptCollect, receiptDrop, scroll, selection, waitText, waitCondition, cancelWaits, watchUser };
 })();

@@ -10,6 +10,7 @@ enum Media {
     /// `progress` gets 0…1 while an export runs (on the main actor).
     static func run(_ op: String, files: [URL], options o: [String: Any],
                     progress: @escaping @MainActor (Double) -> Void) async throws -> String {
+        try Task.checkCancellation()
         guard !files.isEmpty else { throw Pdf.Failure("no files given") }
         for f in files where !FileManager.default.fileExists(atPath: f.path) { throw Pdf.Failure("no such file: \(f.path)") }
         for f in files where !videoTypes.contains(f.pathExtension.lowercased()) && !audioTypes.contains(f.pathExtension.lowercased()) {
@@ -17,6 +18,7 @@ enum Media {
         }
         let overwrite = o["overwrite"] as? Bool == true
         let out = try (o["out"] as? String).map { try Pdf.resolveOutput(URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath), sources: files, overwrite: overwrite) }
+        let replacement = try out.flatMap { try Replacement.capture($0, overwrite: overwrite) }
         let audioOnly = files.allSatisfy { audioTypes.contains($0.pathExtension.lowercased()) }
         let ext = audioOnly ? "m4a" : "mp4"
 
@@ -41,7 +43,7 @@ enum Media {
                 at = at + duration
             }
             let dest = out ?? Pdf.output(for: files[0], suffix: "combined", ext: ext)
-            let how = try await export(comp, to: dest, presets: audioOnly ? [AVAssetExportPresetAppleM4A] : [AVAssetExportPresetPassthrough, AVAssetExportPresetHighestQuality], progress: progress)
+            let how = try await export(comp, to: dest, replacement: replacement, presets: audioOnly ? [AVAssetExportPresetAppleM4A] : [AVAssetExportPresetPassthrough, AVAssetExportPresetHighestQuality], progress: progress)
             return "combined \(files.count) files (\(clock(at))) → \(describe(dest))\(how)"
 
         case "trim":
@@ -52,7 +54,7 @@ enum Media {
             guard end > start else { throw Pdf.Failure("end must be after start (the file is \(clock(duration)) long)") }
             let dest = out ?? Pdf.output(for: files[0], suffix: "trimmed", ext: ext)
             let range = CMTimeRange(start: CMTime(seconds: start, preferredTimescale: 600), end: CMTime(seconds: end, preferredTimescale: 600))
-            let how = try await export(asset, to: dest, presets: audioOnly ? [AVAssetExportPresetAppleM4A] : [AVAssetExportPresetPassthrough, AVAssetExportPresetHighestQuality],
+            let how = try await export(asset, to: dest, replacement: replacement, presets: audioOnly ? [AVAssetExportPresetAppleM4A] : [AVAssetExportPresetPassthrough, AVAssetExportPresetHighestQuality],
                                        range: range, progress: progress)
             return "trimmed to \(clock(range.start))–\(clock(range.end)) → \(describe(dest))\(how)"
 
@@ -70,21 +72,23 @@ enum Media {
             // Encoded beside the destination first; it only replaces/creates `dest` when it is actually smaller.
             let candidate = Pdf.scratch(for: dest)
             try await transcode(AVURLAsset(url: files[0]), to: candidate, bitrateShare: share, maxHeight: maxHeight, progress: progress)
+            defer { try? FileManager.default.removeItem(at: candidate) }
+            try Task.checkCancellation()
+            guard fileSize(candidate) > 0 else { throw Pdf.Failure("the compressed video was empty") }
             guard fileSize(candidate) < fileSize(files[0]) else {
-                try? FileManager.default.removeItem(at: candidate)   // only the file this job just created
                 return "\(files[0].lastPathComponent) is already well compressed (\(size(files[0]))); \(level == "extreme" ? "it can't get smaller" : "level \"extreme\" lowers the resolution to shrink it")"
             }
-            try Pdf.commit(candidate, to: dest)
+            try commit(candidate, to: dest, replacing: replacement)
             return "compressed \(files[0].lastPathComponent): \(size(files[0])) → \(size(dest)) (−\(100 - fileSize(dest) * 100 / max(fileSize(files[0]), 1))%) → \(dest.path)"
 
         case "to_mp4":
             let dest = out ?? Pdf.output(for: files[0], suffix: nil, ext: "mp4")
-            let how = try await export(AVURLAsset(url: files[0]), to: dest, presets: [AVAssetExportPresetPassthrough, AVAssetExportPresetHighestQuality], progress: progress)
+            let how = try await export(AVURLAsset(url: files[0]), to: dest, replacement: replacement, presets: [AVAssetExportPresetPassthrough, AVAssetExportPresetHighestQuality], progress: progress)
             return "converted → \(describe(dest))\(how)"
 
         case "to_audio":
             let dest = out ?? Pdf.output(for: files[0], suffix: nil, ext: "m4a")
-            _ = try await export(AVURLAsset(url: files[0]), to: dest, presets: [AVAssetExportPresetAppleM4A], progress: progress)
+            _ = try await export(AVURLAsset(url: files[0]), to: dest, replacement: replacement, presets: [AVAssetExportPresetAppleM4A], progress: progress)
             return "audio saved → \(describe(dest))"
 
         case "info":
@@ -105,9 +109,43 @@ enum Media {
         }
     }
 
+    /// A long export must not overwrite a file created by another process while
+    /// the encoder was running. A replacement is tied to the original destination.
+    struct Replacement: Equatable {
+        let file: UInt64
+        let device: UInt64
+        let size: UInt64
+        let modified: Date
+
+        static func capture(_ url: URL, overwrite: Bool) throws -> Self? {
+            guard overwrite, FileManager.default.fileExists(atPath: url.path) else { return nil }
+            let details = try FileManager.default.attributesOfItem(atPath: url.path)
+            guard details[.type] as? FileAttributeType == .typeRegular,
+                  let file = details[.systemFileNumber] as? NSNumber,
+                  let device = details[.systemNumber] as? NSNumber,
+                  let size = details[.size] as? NSNumber,
+                  let modified = details[.modificationDate] as? Date else {
+                throw Pdf.Failure("cannot verify the output file; choose a new filename")
+            }
+            return Self(file: file.uint64Value, device: device.uint64Value, size: size.uint64Value, modified: modified)
+        }
+    }
+
+    static func commit(_ temporary: URL, to destination: URL, replacing original: Replacement?) throws {
+        try Task.checkCancellation()
+        if let original {
+            guard try Replacement.capture(destination, overwrite: true) == original else {
+                throw Pdf.Failure("the destination changed during export; choose a new filename")
+            }
+            try Pdf.commit(temporary, to: destination)
+        } else {
+            try FileManager.default.moveItem(at: temporary, to: destination)
+        }
+    }
+
     /// Exports with the first preset that works (passthrough can fail when the clips' formats differ).
     /// Returns a note when it had to re-encode.
-    private static func export(_ asset: AVAsset, to dest: URL, presets: [String], range: CMTimeRange? = nil,
+    private static func export(_ asset: AVAsset, to dest: URL, replacement: Replacement?, presets: [String], range: CMTimeRange? = nil,
                                progress: @escaping @MainActor (Double) -> Void) async throws -> String {
         var lastError: Error?
         for (i, preset) in presets.enumerated() {
@@ -115,8 +153,9 @@ enum Media {
             let type: AVFileType = dest.pathExtension.lowercased() == "m4a" ? .m4a : .mp4
             guard session.supportedFileTypes.contains(type) else { continue }
             // Written to a hidden sibling and moved into place on success: a failed or cancelled export never touches `dest`.
+            try Task.checkCancellation()
             let temp = Pdf.scratch(for: dest)
-            try? FileManager.default.removeItem(at: temp)
+            defer { try? FileManager.default.removeItem(at: temp) }
             session.outputURL = temp
             session.outputFileType = type
             session.shouldOptimizeForNetworkUse = true
@@ -133,13 +172,12 @@ enum Media {
                 }
             } onCancel: { session.cancelExport() }
             ticker.cancel()
+            try Task.checkCancellation()
             if session.status == .completed {
-                try Pdf.commit(temp, to: dest)
+                try commit(temp, to: dest, replacing: replacement)
                 return i > 0 && preset != AVAssetExportPresetAppleM4A ? " (re-encoded: the clips' formats differ)" : ""
             }
             lastError = session.error
-            try? FileManager.default.removeItem(at: temp)
-            if Task.isCancelled { throw CancellationError() }
         }
         throw Pdf.Failure("export failed: \(lastError?.localizedDescription ?? "unsupported format")")
     }
@@ -153,6 +191,9 @@ enum Media {
         let natural = try await vTrack.load(.naturalSize)
         let transform = try await vTrack.load(.preferredTransform)
         let sourceRate = Double(try await vTrack.load(.estimatedDataRate))
+        guard natural.width.isFinite, natural.height.isFinite, natural.width >= 2, natural.height >= 2,
+              natural.width <= 65536, natural.height <= 65536, sourceRate.isFinite, sourceRate >= 0,
+              sourceRate < 1e12, duration.isFinite, duration > 0 else { throw Pdf.Failure("invalid video dimensions, rate or duration") }
         let scale = min(1, maxHeight / min(natural.width, natural.height))
         let even = { (v: CGFloat) in Int((v * scale / 2).rounded()) * 2 }
         let (w, h) = (even(natural.width), even(natural.height))
@@ -160,12 +201,14 @@ enum Media {
 
         let finalDest = dest
         let dest = Pdf.scratch(for: finalDest)   // moved over `finalDest` only when the whole transcode succeeded
-        try? FileManager.default.removeItem(at: dest)
+        try Task.checkCancellation()
+        defer { try? FileManager.default.removeItem(at: dest) }
         let reader = try AVAssetReader(asset: asset)
         let writer = try AVAssetWriter(outputURL: dest, fileType: .mp4)
         writer.shouldOptimizeForNetworkUse = true
         let vOut = AVAssetReaderTrackOutput(track: vTrack, outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange])
         vOut.alwaysCopiesSampleData = false
+        guard reader.canAdd(vOut) else { throw Pdf.Failure("cannot decode this video track") }
         reader.add(vOut)
         let vIn = AVAssetWriterInput(mediaType: .video, outputSettings: [
             AVVideoCodecKey: AVVideoCodecType.hevc, AVVideoWidthKey: w, AVVideoHeightKey: h,
@@ -174,61 +217,70 @@ enum Media {
         ])
         vIn.transform = transform
         vIn.expectsMediaDataInRealTime = false
+        guard writer.canAdd(vIn) else { throw Pdf.Failure("cannot encode this video track") }
         writer.add(vIn)
         var pairs = [(vOut as AVAssetReaderOutput, vIn)]
         if let aTrack {
             let aOut = AVAssetReaderTrackOutput(track: aTrack, outputSettings: [AVFormatIDKey: kAudioFormatLinearPCM])
+            guard reader.canAdd(aOut) else { throw Pdf.Failure("cannot decode this audio track") }
             reader.add(aOut)
             let aIn = AVAssetWriterInput(mediaType: .audio, outputSettings: [
                 AVFormatIDKey: kAudioFormatMPEG4AAC, AVNumberOfChannelsKey: 2, AVSampleRateKey: 44_100, AVEncoderBitRateKey: 96_000,
             ])
             aIn.expectsMediaDataInRealTime = false
+            guard writer.canAdd(aIn) else { throw Pdf.Failure("cannot encode this audio track") }
             writer.add(aIn)
             pairs.append((aOut, aIn))
         }
-        guard reader.startReading() else { try? FileManager.default.removeItem(at: dest); throw Pdf.Failure("couldn't read the video: \(reader.error?.localizedDescription ?? "")") }
-        guard writer.startWriting() else { try? FileManager.default.removeItem(at: dest); throw Pdf.Failure("couldn't write the video: \(writer.error?.localizedDescription ?? "")") }
+        guard reader.startReading() else { throw Pdf.Failure("couldn’t read the video: \(reader.error?.localizedDescription ?? "")") }
+        defer {
+            if reader.status == .reading { reader.cancelReading() }
+            if writer.status == .writing { writer.cancelWriting() }
+        }
+        guard writer.startWriting() else { throw Pdf.Failure("couldn’t write the video: \(writer.error?.localizedDescription ?? "")") }
         writer.startSession(atSourceTime: .zero)
 
-        let cancelled = { Task.isCancelled }
-        await withTaskGroup(of: Void.self) { group in
-            for (i, (output, input)) in pairs.enumerated() {
-                group.addTask {
-                    await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
-                        let queue = DispatchQueue(label: "clinqy.transcode.\(i)")
-                        var lastTick = Date.distantPast
-                        input.requestMediaDataWhenReady(on: queue) {
-                            while input.isReadyForMoreMediaData {
-                                guard reader.status == .reading, let sample = output.copyNextSampleBuffer() else {
-                                    input.markAsFinished()
-                                    done.resume()
-                                    return
-                                }
-                                input.append(sample)
-                                if i == 0, Date().timeIntervalSince(lastTick) > 0.7, duration > 0 {
-                                    lastTick = Date()
-                                    let p = CMSampleBufferGetPresentationTimeStamp(sample).seconds / duration
-                                    Task { @MainActor in progress(min(1, p)) }
-                                }
-                            }
-                        }
-                    }
+        // One task owns both tracks. Interleave ready inputs, yield under writer
+        // backpressure, and keep cancellation live even while no input is ready.
+        var finished = Set<Int>()
+        var lastTick = Date.distantPast
+        while finished.count < pairs.count {
+            try Task.checkCancellation()
+            guard writer.status == .writing else {
+                throw Pdf.Failure(writer.error?.localizedDescription ?? "the video encoder stopped")
+            }
+            guard reader.status == .reading || reader.status == .completed else {
+                throw Pdf.Failure(reader.error?.localizedDescription ?? "the video reader stopped")
+            }
+            var advanced = false
+            for (index, streams) in pairs.enumerated() where !finished.contains(index) {
+                let (output, input) = streams
+                guard input.isReadyForMoreMediaData else { continue }
+                advanced = true
+                guard reader.status == .reading, let sample = output.copyNextSampleBuffer() else {
+                    input.markAsFinished()
+                    finished.insert(index)
+                    continue
+                }
+                guard input.append(sample) else {
+                    throw Pdf.Failure(writer.error?.localizedDescription ?? "the encoder rejected part of the video")
+                }
+                if index == 0, Date().timeIntervalSince(lastTick) > 0.7 {
+                    lastTick = Date()
+                    let fraction = CMSampleBufferGetPresentationTimeStamp(sample).seconds / duration
+                    if fraction.isFinite { await progress(min(1, max(0, fraction))) }
                 }
             }
+            if !advanced { try await Task.sleep(for: .milliseconds(8)) }
         }
-        if cancelled() || reader.status == .failed {
-            reader.cancelReading()
-            writer.cancelWriting()
-            try? FileManager.default.removeItem(at: dest)
-            if cancelled() { throw CancellationError() }
-            throw Pdf.Failure("couldn't read the video: \(reader.error?.localizedDescription ?? "")")
-        }
+        try Task.checkCancellation()
+        guard reader.status == .completed else { throw Pdf.Failure(reader.error?.localizedDescription ?? "incomplete video") }
         await writer.finishWriting()
+        try Task.checkCancellation()
         guard writer.status == .completed else {
-            try? FileManager.default.removeItem(at: dest)
-            throw Pdf.Failure("couldn't write the video: \(writer.error?.localizedDescription ?? "")")
+            throw Pdf.Failure("couldn’t write the video: \(writer.error?.localizedDescription ?? "")")
         }
-        try Pdf.commit(dest, to: finalDest)
+        try commit(dest, to: finalDest, replacing: nil)
     }
 
     private static func fileSize(_ url: URL) -> Int {

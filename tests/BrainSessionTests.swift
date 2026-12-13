@@ -5,6 +5,13 @@ import Foundation
         setenv("AGY_PATH", URL(fileURLWithPath: "tests/fake-agy.py").standardizedFileURL.path, 1)
         let image = Data([1, 2, 3]).base64EncodedString()
         var checks = 0
+        do {
+            _ = try AgySession(system: "Text only", model: "default", provider: .agyCLI, requiresToolIsolation: true)
+            preconditionFailure("Text-only session accepted a tool-capable CLI")
+        } catch {
+            precondition(error.localizedDescription.contains("tools disabled"))
+            checks += 1
+        }
         for mode in ["skip", "error", "stale", "drop"] {
             let session = try AgySession(system: "Test agent", model: "default")
             if mode == "stale" { _ = try await session.send("CASE:ok", image: image) }

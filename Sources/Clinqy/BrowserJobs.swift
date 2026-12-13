@@ -65,7 +65,14 @@ final class BrowserJobs: ObservableObject {
                                                        foregroundForbidden: mode.foregroundForbidden) else { return nil }
             id = saved
         }
-        if jobs.contains(where: { $0.id == id }) { return id }
+        if let previous = jobs.first(where: { $0.id == id }) {
+            if !previous.finished { return id }
+            // A review can reopen a durable task before its old result badge has faded.
+            guard let record = TaskStore.shared.record(id), record.state == .queued else { return nil }
+            previous.detail?.close()
+            previous.buddy?.dismiss()
+            jobs.removeAll { $0 === previous }
+        }
         let job = Job(id: id, request: request, test: test, model: model, provider: provider, files: files,
                       browser: BrowserTaskRouting.browser(in: request) ?? browser, parent: parent, receipt: receipt,
                       color: color(at: jobs.count))
@@ -169,16 +176,21 @@ final class BrowserJobs: ObservableObject {
     /// timeout with a safe default, and are answered back to this exact job.
     private func notifyQuestion(_ job: Job, worker: Agent) {
         guard let question = worker.question, !job.test else { return }
-        let pending = RunSupervisor.shared.question(run: job.id, text: question.text, options: question.options, sensitive: question.sensitive) { [weak worker] fallback in
+        let publicQuestion = question.localOnly ? "Review the connection request in Clinqy" : question.text
+        let publicOptions = question.localOnly ? [] : question.options
+        let privateAnswer = question.sensitive || question.localOnly
+        let pending = RunSupervisor.shared.question(run: job.id, text: publicQuestion, options: publicOptions, sensitive: privateAnswer) { [weak worker] fallback in
             guard let worker, worker.question == question else { return }
             Agent.writeLog("question timed out; using the safe default: " + (fallback.map { String($0.prefix(60)) } ?? "(no answer)"))
             // Marked as a timeout default even when it is a plain option ("No"): never filled in, remembered or read as a yes.
             worker.answer(AskApproval.timeoutReply(fallback))
         }
-        Notifier.ask(question.text, options: question.options, sensitive: question.sensitive, run: job.id, note: pending.note,
-                     title: String(job.request.prefix(80)))
+        Notifier.ask(publicQuestion, options: publicOptions, sensitive: privateAnswer, run: job.id, note: pending.note,
+                     title: question.localOnly ? nil : String(job.request.prefix(80)))
         // Telegram-owned jobs are also asked by the agent itself; Telegram ignores the repeat.
-        Telegram.shared.ask(question.text, options: question.options, sensitive: question.sensitive, from: worker)
+        if !question.localOnly {
+            Telegram.shared.ask(question.text, options: question.options, sensitive: question.sensitive, requiresReply: question.requiresTelegramReply, from: worker)
+        }
     }
 
     private func parallel(_ parent: Job, requests: [String]) async -> (ok: Bool, summary: String) {
@@ -223,7 +235,9 @@ final class BrowserJobs: ObservableObject {
         if !job.test, let worker = job.agent {
             // Like any other background run: say when it's through. Parallel children report through their parent.
             if job.parent == nil {
-                Notifier.finished(request: job.request, answer: answer, ok: ok, result: worker.result,
+                Notifier.finished(request: worker.usedConnectionContext ? "Connection task" : job.request,
+                                  answer: worker.usedConnectionContext ? "Open Clinqy for the result." : answer,
+                                  ok: ok, result: worker.usedConnectionContext ? nil : worker.result,
                                   needsLook: !ok && worker.finishStatus == Agent.unconfirmedStatus)
             }
             // Mirrored (non-Telegram) jobs get their terminal card here; Telegram-owned ones already did.
@@ -238,7 +252,7 @@ final class BrowserJobs: ObservableObject {
         objectWillChange.send()
         Task { @MainActor [weak self, weak job] in
             try? await Task.sleep(for: .seconds(8))
-            if let job { self?.dismiss(job.id, closeDetails: false) }
+            if let job, self?.jobs.contains(where: { $0 === job }) == true { self?.dismiss(job.id, closeDetails: false) }
         }
         // Agent.finish persists the terminal checkpoint after invoking onFinish. Defer queue
         // admission until that write completes, otherwise a full queue can remain stranded.

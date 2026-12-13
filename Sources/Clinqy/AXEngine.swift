@@ -837,6 +837,26 @@ enum AXEngine {
     /// Current frame of an element, or nil if it no longer exists.
     static func liveFrame(of element: AXUIElement) -> CGRect? { frame(of: element) }
 
+    /// An annotation follows the same AX object through scroll panes; a recycled row with a
+    /// changed name must lose its mark. Keep clipping local to the observed window and panes.
+    static func annotationBounds(of target: UIElementInfo, in window: NativeWindowObservation) -> (current: Bool, rect: CGRect?) {
+        let element = target.element
+        guard let role: String = attr(element, kAXRoleAttribute), role == target.role,
+              label(of: element, role: role) == target.label else { return (false, nil) }
+        var clipped = frame(of: element)?.intersection(window.frame) ?? .null
+        var parent: AXUIElement? = element
+        for _ in 0..<32 {
+            guard let node = parent else { break }
+            if CFEqual(node, window.element) {
+                return (true, clipped.width > 2 && clipped.height > 2 ? clipped : nil)
+            }
+            if let nodeRole: String = attr(node, kAXRoleAttribute), nodeRole == "AXScrollArea",
+               let bounds = frame(of: node) { clipped = clipped.intersection(bounds) }
+            parent = attr(node, kAXParentAttribute)
+        }
+        return (false, nil)
+    }
+
     /// On-screen frame of the browser's page area (the largest AXWebArea in the focused window).
     static func webAreaFrame(of app: NSRunningApplication) -> CGRect? {
         let root = AXUIElementCreateApplication(app.processIdentifier)
@@ -867,9 +887,21 @@ enum AXEngine {
     }
 
     /// Text currently selected in the app's focused element, if any.
+    /// Check before both the AX read and any clipboard or browser fallback.
+    static func allowsSelectionCapture(in app: NSRunningApplication) -> Bool {
+        guard !Safety.screenLocked, Safety.secureInputBlock() == nil,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier else { return false }
+        let root = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(root, 0.2)
+        guard let field: AXUIElement = attr(root, kAXFocusedUIElementAttribute) else { return true }
+        let protected: Bool = attr(field, "AXProtectedContent") ?? false
+        return !protected && !Safety.isSecureField(field)
+    }
+
     static func selectedText(of app: NSRunningApplication) -> String? {
         let root = AXUIElementCreateApplication(app.processIdentifier)
         guard let f: AXUIElement = attr(root, kAXFocusedUIElementAttribute),
+              !Safety.isSecureField(f), attr(f, "AXProtectedContent") != true,
               let text: String = attr(f, kAXSelectedTextAttribute) else { return nil }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed

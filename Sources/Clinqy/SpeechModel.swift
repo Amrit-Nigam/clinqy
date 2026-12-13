@@ -32,7 +32,9 @@ final class SpeechModel: ObservableObject {
     static var vocabulary: [String] {
         let apps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }.compactMap(\.cleanName).prefix(20)
         var seen = Set<String>()
-        return (NameHints.vocabulary + ["Clinqy", "WhatsApp", "YouTube", "Google", "GitHub"] + apps).filter { seen.insert($0.lowercased()).inserted }
+        let names = VoiceWord.current.map(\.spelling) + NameHints.vocabulary
+        let words = names + ["Clinqy", "WhatsApp", "YouTube", "Google", "GitHub"] + apps
+        return Array(words.filter { seen.insert($0.lowercased()).inserted }.prefix(100))
     }
 
     var isReady: Bool { state == .ready && preparedFor == Self.key }

@@ -4,8 +4,8 @@ const URL_ = "ws://127.0.0.1:47823";
 // This script's own version, kept equal to manifest.json's. Chrome can keep running an older copy of the worker after
 // a reload (the manifest is re-read, the script isn't), so the app checks this one, not the manifest's.
 const SCRIPT_VERSION = "1.9.16";
-const SCRIPT_BUILD = "2026-11-browser-reliability-4";
-const CAPABILITIES = ["document-tokens", "task-ownership", "condition-waits", "activity-phases", "cooperative-cancellation", "upload-readback", "html-range-state", "effect-receipts", "adopted-tabs"];
+const SCRIPT_BUILD = "2026-12-annotations-2";
+const CAPABILITIES = ["document-tokens", "task-ownership", "condition-waits", "activity-phases", "cooperative-cancellation", "upload-readback", "html-range-state", "effect-receipts", "adopted-tabs", "anchored-annotations"];
 let socket = null;
 let retry = 1000;
 // A snapshot must not overwrite index maps while an earlier action is resolving its target.
@@ -242,6 +242,62 @@ async function route(tabId, index) {
   const it = ((await mapFor(tabId)).items || {})[index];
   if (!it) throw new Error("element w" + index + " isn't on the page now; take a new look");
   return { frameId: it[0], local: it[1] };
+}
+
+async function drawAnnotations(tab, marks) {
+  if (!tab.active || !(await chrome.windows.get(tab.windowId)).focused)
+    throw new Error("bring the observed browser tab into view before drawing annotations");
+  const shapes = new Set(["arrow", "highlight", "line", "ring", "callout"]);
+  if (!Array.isArray(marks) || !marks.length || marks.length > 8) throw new Error("expected one to eight annotations");
+  const groups = new Map();
+  for (const mark of marks) {
+    if (!mark || !Object.keys(mark).every(key => ["index", "endIndex", "shape", "label"].includes(key)) ||
+        !shapes.has(mark.shape) || !Number.isSafeInteger(mark.index) || mark.index < 0 ||
+        (mark.label != null && (typeof mark.label !== "string" || mark.label.length > 240 || /[\r\n]/.test(mark.label))) ||
+        (mark.endIndex != null && (!Number.isSafeInteger(mark.endIndex) || mark.endIndex < 0 || !["arrow", "line"].includes(mark.shape))))
+      throw new Error("invalid annotation shape, label or element reference");
+    const { frameId, local } = await route(tab.id, mark.index);
+    const end = mark.endIndex == null ? null : await route(tab.id, mark.endIndex);
+    if (end && end.frameId !== frameId) throw new Error("an arrow or line must connect elements within the same browser frame");
+    if (!groups.has(frameId)) groups.set(frameId, []);
+    groups.get(frameId).push({ index: local, endIndex: end?.local, shape: mark.shape, label: mark.label });
+  }
+  const map = await mapFor(tab.id);
+  for (const [frame, group] of groups) {
+    if (!map.frameTokens?.[frame] || !(await frameChainStable(tab.id, map, frame)))
+      throw new Error("an annotation frame moved or was replaced; take a fresh look");
+    await call(tab.id, frame, "checkAnnotations", [group]);
+  }
+  if (!(await chrome.tabs.get(tab.id)).active || !(await chrome.windows.get(tab.windowId)).focused)
+    throw new Error("the browser window or tab moved out of view before drawing annotations");
+  const id = crypto.randomUUID();
+  try {
+    const shown = await Promise.allSettled([...groups].map(([frame, group]) => call(tab.id, frame, "drawAnnotations", [id, group])));
+    const failed = shown.find(result => result.status === "rejected");
+    if (failed) throw failed.reason;
+    assertRequestLive(tab.id);
+    return { shown: shown.reduce((sum, result) => sum + result.value.shown, 0) };
+  } catch (error) {
+    await Promise.allSettled([...groups.keys()].map(frameId => chrome.scripting.executeScript({
+      target: { tabId: tab.id, frameIds: [frameId] }, func: runner,
+      args: ["dropAnnotations", [id], map.frameTokens[frameId]]
+    })));
+    throw error;
+  }
+}
+
+async function setCaptureOverlaysHidden(tabId, hidden) {
+  const visibility = (hidden, activity) => {
+    if (activity) window.__clinqyActivity?.setCaptureHidden(hidden);
+    window.__clinqy?.setAnnotationCaptureHidden?.(hidden);
+  };
+  await chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, func: visibility, args: [hidden, true] });
+  // Some pages contain unscriptable frames. Preserve screenshots of the top page and any
+  // other scriptable frames even if allFrames injection cannot reach each embedded document.
+  const frames = Object.keys((await mapFor(tabId)).frameTokens || {}).map(Number).filter(id => id !== 0);
+  await Promise.allSettled(frames.map(frameId => chrome.scripting.executeScript({
+    target: { tabId, frameIds: [frameId] }, func: visibility, args: [hidden, false]
+  })));
 }
 
 const pageOf = (url) => { try { const u = new URL(url); return u.origin + u.pathname; } catch { return url || ""; } };
@@ -1294,7 +1350,7 @@ async function handleCommand(msg) {
     if (!(await activityTabs()).includes(tab.id)) return {updated:false};
     await showActivity(tab.id,{kind:msg.phase}); return {updated:true};
   }
-  msg._activity = !userReleased.has(tab.id) && (msg.activity || (await activityTabs()).includes(tab.id));
+  msg._activity = !["annotate", "annotationCaptureVisibility"].includes(msg.cmd) && !userReleased.has(tab.id) && (msg.activity || (await activityTabs()).includes(tab.id));
   if (msg._activity) {
     const kind = activityKind(msg);
     const state = {kind,stage:"prepare"};
@@ -1321,18 +1377,14 @@ async function handleCommand(msg) {
     // The debugger helper only accepts tabs opened by Clinqy. Never activate a tab or capture the user's display.
     if (msg.tabId == null) throw new Error("task screenshot requires an explicit tab");
     // Our task feedback is not page evidence. Hide it only for capture, restoring even on CDP failure.
-    const captureVisibility = async hidden => {
-      await chrome.scripting.executeScript({ target: { tabId: tab.id, frameIds: [0] },
-        func: hidden => window.__clinqyActivity?.setCaptureHidden(hidden), args: [hidden] });
-    };
     let captured;
     try {
-      await captureVisibility(true);
+      await setCaptureOverlaysHidden(tab.id, true);
       captured = await cdp(tab.id, "Page.captureScreenshot", {
         format: msg.format || "png", ...(msg.quality ? { quality: Number(msg.quality) } : {}), fromSurface: true, captureBeyondViewport: false
       });
     } finally {
-      try { await captureVisibility(false); } catch {} // A navigated/closed document no longer owns this overlay.
+      try { await setCaptureOverlaysHidden(tab.id, false); } catch {} // A navigated/closed document no longer owns this overlay.
     }
     // Freshness/coverage: which observation this picture matches, when it was taken, and what it can show.
     const meta = { capturedAt: Date.now(), coverage: "viewport", beyondViewport: false };
@@ -1433,6 +1485,13 @@ async function handleCommand(msg) {
     return await call(tab.id, frameId, name, [local, ...extra]);
   };
   switch (msg.cmd) {
+    case "annotate":
+      if (msg.tabId == null) throw new Error("annotations require an explicit observed tab");
+      return await drawAnnotations(tab, msg.marks);
+    case "annotationCaptureVisibility":
+      if (msg.tabId == null || typeof msg.hidden !== "boolean") throw new Error("annotation visibility requires an explicit observed tab and visibility");
+      await setCaptureOverlaysHidden(tab.id, msg.hidden);
+      return { hidden: msg.hidden };
     case "values": {
       const groups = new Map(), result = {};
       for (const index of (msg.indices || []).slice(0, 200)) {

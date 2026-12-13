@@ -214,21 +214,23 @@ enum MCPServer {
 
     /// The app, not this relay process (both are the same binary).
     private static var appRunning: Bool {
-        NSRunningApplication.runningApplications(withBundleIdentifier: "com.amritnigam.clinqy")
-            .contains { $0.processIdentifier != getpid() && !$0.isTerminated }
+        DesktopLaunch.running != nil
     }
 
     private static func ensureApp() async -> Bool {
+        guard DesktopLaunch.relayIssue == nil else { return false }
         if appRunning { return true }
-        shell("/usr/bin/open", ["-g", "-b", "com.amritnigam.clinqy"])
+        guard !DesktopLaunch.isPreview else { return false }
+        shell("/usr/bin/open", DesktopLaunch.openArguments())
         for _ in 0..<20 where !appRunning { try? await Task.sleep(for: .milliseconds(250)) }
         try? await Task.sleep(for: .seconds(2))   // let it register its URL handler and start the bridge
-        return appRunning
+        return appRunning && DesktopLaunch.relayIssue == nil
     }
 
     /// Opens clinqy://<host>?… with the CLI token, in the background (like `open -g`), so focus stays where it is.
     @discardableResult
     static func openLink(_ host: String, _ query: [String: String]) -> Bool {
+        guard DesktopLaunch.relayIssue == nil else { return false }
         let token = (try? String(contentsOf: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/clinqy/cli-token"),
                                  encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         // Encode everything but unreserved characters: "&", "=", "+" and "#" in a task must stay part of it.
@@ -236,7 +238,7 @@ enum MCPServer {
         let enc = { (s: String) in s.addingPercentEncoding(withAllowedCharacters: safe) ?? "" }
         let q = (query.sorted { $0.key < $1.key } + [("token", token)]).map { "\(enc($0.0))=\(enc($0.1))" }.joined(separator: "&")
         guard let url = URL(string: "clinqy://\(host)?\(q)") else { return false }
-        return shell("/usr/bin/open", ["-g", url.absoluteString]) == 0
+        return shell("/usr/bin/open", DesktopLaunch.openArguments(url: url)) == 0
     }
 
     @discardableResult
@@ -252,7 +254,7 @@ enum MCPServer {
     }
 
     static func run(_ task: String, dry: Bool, background: Bool = false, timeout: Double, receipt: String = UUID().uuidString) async -> [String: Any] {
-        guard await ensureApp() else { return text("Clinqy couldn't start. Build/install the app first.", isError: true) }
+        guard await ensureApp() else { return text(DesktopLaunch.relayIssue ?? "Clinqy couldn't start. Build/install the app first.", isError: true) }
         let requestedMode = await MainActor.run { var text = task; return Background.choice(&text) }
         let useBackground = requestedMode ?? (background || (!dry && BrowserTaskRouting.isBrowserTask(task)))
         guard let file = RunReceipt.url(receipt),
@@ -277,7 +279,7 @@ enum MCPServer {
     /// must be inspected, not resent. The app claims each unique request before execution.
     static func control(_ arguments: [String: Any]) async -> [String: Any] {
         if let why = ControlProtocol.validateRequest(arguments) { return text(why, isError: true) }
-        guard await ensureApp() else { return text("Clinqy couldn't start. Build/install the updated app first.", isError: true) }
+        guard await ensureApp() else { return text(DesktopLaunch.relayIssue ?? "Clinqy couldn't start. Build/install the updated app first.", isError: true) }
         if let result = await controlOverSocket(arguments) { return result }
         let id = UUID().uuidString
         let dir = support.appendingPathComponent("cli", isDirectory: true)

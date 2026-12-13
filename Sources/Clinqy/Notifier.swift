@@ -9,6 +9,7 @@ enum Notifier {
     static var onAnswer: (_ text: String, _ run: UUID?) -> Void = { _, _ in }
     /// The user tapped a notification (true: the question one): show them Clinqy, or the work.
     static var onOpen: (_ question: Bool, _ run: UUID?) -> Void = { _, _ in }
+    static var onSaved: (String) -> Void = { _ in }
 
     private static let delegate = Delegate()
     /// Which question is on show and the options it was issued with; responses resolve through it by notification id.
@@ -108,6 +109,10 @@ enum Notifier {
     }
 
     fileprivate static func respond(notificationID: String, action: String, typed: String?, link: String?) {
+        if notificationID.hasPrefix("clinqy.saved.") {
+            if action == UNNotificationDefaultActionIdentifier { onSaved(notificationID) }
+            return
+        }
         switch action {
         case "bring":
             AgentScreen.bringHere()
