@@ -7,10 +7,56 @@ import Speech
 /// ready, Apple dictation (SFSpeechRecognizer) does.
 @MainActor
 final class Voice: ObservableObject {
+    static let shared = Voice()
+    @Published private(set) var starting = false
+    @Published private(set) var draftOwner: UUID?
+    private var draftCompletion: ((String) -> Void)?
+    var busy: Bool { starting || isListening || isTranscribing || LiveMicrophone.shared.active }
+
+    func dictateDraft(for thread: UUID, completion: @escaping (String) -> Void) {
+        guard !busy else { return }
+        ReplySpeaker.shared.stop()
+        draftOwner = thread
+        draftCompletion = completion
+        start(autoStop: true, giveUpAfter: 12)
+    }
+
+    func cancelDraft(for thread: UUID? = nil) {
+        guard let owner = draftOwner, thread == nil || owner == thread else { return }
+        cancel()
+    }
+
+    private func finishText(_ text: String) {
+        guard !Safety.screenLocked else {
+            let drafting = draftOwner != nil
+            draftOwner = nil
+            draftCompletion = nil
+            if !drafting { onGaveUp() }
+            return
+        }
+        if let finish = draftCompletion {
+            draftOwner = nil
+            draftCompletion = nil
+            finish(text)
+        } else if !text.isEmpty {
+            onFinal(text)
+        } else {
+            onGaveUp()
+        }
+    }
     @Published private(set) var isListening = false
     @Published private(set) var transcript = ""
     @Published private(set) var level: CGFloat = 0
-    @Published private(set) var error: String?
+    @Published private(set) var error: String? {
+        didSet {
+            guard error != nil else { return }
+            startupTimeout?.cancel()
+            startupTimeout = nil
+            starting = false
+            isFollowUp = false
+            if draftOwner != nil { finishText("") } else { onGaveUp() }
+        }
+    }
     /// True while the speech model finishes the last words after the mic closed.
     @Published private(set) var isTranscribing = false
 
@@ -30,26 +76,54 @@ final class Voice: ObservableObject {
     private var transcription: Task<AnyObject?, Never>?
 
     /// Apple dictation in the user's voice language: Indian English hears Hinglish best.
-    private static func recognizer(for language: String) -> SFSpeechRecognizer? {
+    static func recognizer(for language: String) -> SFSpeechRecognizer? {
         let id: String? = switch language {
         case "hinglish": "en-IN"
         case "hi": "hi-IN"
-        case "en": Locale.current.region?.identifier == "IN" ? "en-IN" : nil
+        case "en": Locale.current.region?.identifier == "IN" ? "en-IN" : (Locale.current.language.languageCode?.identifier == "en" ? Locale.current.identifier : "en-US")
         case "auto", "": nil
         default: language
         }
-        return id.flatMap { SFSpeechRecognizer(locale: Locale(identifier: $0)) }
-            ?? SFSpeechRecognizer(locale: Locale.current) ?? SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
+        if let id {
+            guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: id)),
+                  recognizer.locale.language.languageCode == Locale(identifier: id).language.languageCode else { return nil }
+            return recognizer
+        }
+        return SFSpeechRecognizer(locale: Locale.current) ?? SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
     }
     private var lastChange = Date()
+    private var lastVoiced = Date()
     private var silenceTimer: Timer?
     private var delivered = false
+    private var segmentFailures = 0
+    private var dictionary: [VoiceWord] = []
+
+    private func corrected(_ raw: String) -> String {
+        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return VoiceWord.apply(to: NameHints.correct(clean), words: dictionary)
+    }
+
+    private func interrupted(_ reason: String) {
+        let words = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        let owner = draftOwner
+        let finish = draftCompletion
+        cancel()
+        if let owner {
+            draftOwner = owner
+            draftCompletion = finish
+        }
+        error = reason
+        if !words.isEmpty && !Safety.screenLocked {
+            DictationReview.shared.present(words, reason: reason + " Review the partial transcript. No command was sent.")
+        }
+    }
     /// Identity of the recording in progress (bumped by every `begin`). Delayed finalization and recognizer
     /// callbacks carry the one they started under and are dropped once a newer recording owns the shared state.
     private var recording = 0
     /// Identity of the latest `start` request: a permission prompt answered after `cancel()` or a newer `start`
     /// must not open the mic.
     private var startRequest = 0
+    private var startupTimeout: Task<Void, Never>?
     /// The recording id of the last delivered/cancelled stop, readable by tests and logs.
     var currentRecording: Int { recording }
 
@@ -60,29 +134,50 @@ final class Voice: ObservableObject {
 
     /// `giveUpAfter`: close the mic quietly if nothing is said within that many seconds (follow-up listening).
     func start(autoStop: Bool = true, giveUpAfter: TimeInterval? = nil) {
-        guard !isListening else { return }
+        guard !busy else { return }
+        guard !Safety.screenLocked else { error = "Unlock your Mac to start the microphone."; return }
+        guard Self.isSupported else { error = "Voice needs to run inside Clinqy.app."; return }
+        starting = true
+        transcript = ""
         startRequest += 1
         let requestID = startRequest
-        isFollowUp = giveUpAfter != nil
-        guard Self.isSupported else { error = "Voice needs the Clinqy app bundle (run ./build.sh run)"; return }
+        isFollowUp = draftOwner == nil && giveUpAfter != nil
         error = nil
+        startupTimeout = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(30)) } catch { return }
+            guard let self, self.startRequest == requestID, self.starting else { return }
+            self.error = "Microphone access didn’t finish. Check for a macOS permission prompt, then try again."
+        }
+        if SpeechModel.shared.isReady {
+            openMicrophone(requestID, autoStop: autoStop, giveUpAfter: giveUpAfter)
+            return
+        }
         SFSpeechRecognizer.requestAuthorization { status in
             Task { @MainActor in
-                guard requestID == self.startRequest, !self.isListening else { return }
-                // The Mac's speech model needs only the microphone; Apple dictation also needs Speech Recognition.
+                guard requestID == self.startRequest, self.starting else { return }
                 guard status == .authorized || SpeechModel.shared.isReady else {
                     self.error = "Allow Speech Recognition for Clinqy in System Settings → Privacy & Security"
                     return
                 }
-                AVCaptureDevice.requestAccess(for: .audio) { ok in
-                    Task { @MainActor in
-                        guard requestID == self.startRequest, !self.isListening else { return }
-                        if ok { self.begin(autoStop: autoStop, giveUpAfter: giveUpAfter) } else {
-                            self.error = "Allow Microphone for Clinqy in System Settings → Privacy & Security"
-                        }
-                    }
+                self.openMicrophone(requestID, autoStop: autoStop, giveUpAfter: giveUpAfter)
+            }
+        }
+    }
+
+    private func openMicrophone(_ requestID: Int, autoStop: Bool, giveUpAfter: TimeInterval?) {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized:
+            begin(autoStop: autoStop, giveUpAfter: giveUpAfter)
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .audio) { ok in
+                Task { @MainActor in
+                    guard requestID == self.startRequest, self.starting else { return }
+                    if ok { self.begin(autoStop: autoStop, giveUpAfter: giveUpAfter) }
+                    else { self.error = "Allow Microphone for Clinqy in System Settings → Privacy & Security" }
                 }
             }
+        default:
+            error = "Allow Microphone for Clinqy in System Settings → Privacy & Security"
         }
     }
 
@@ -137,12 +232,23 @@ final class Voice: ObservableObject {
     private var partial = ""
 
     private func begin(autoStop: Bool, giveUpAfter: TimeInterval? = nil) {
+        guard !Safety.screenLocked else { error = "Unlock your Mac to start the microphone."; return }
         let native = SpeechModel.shared.isReady
         if !native {
+            guard SFSpeechRecognizer.authorizationStatus() == .authorized else {
+                error = "Allow Speech Recognition for Clinqy in System Settings → Privacy & Security"
+                return
+            }
             recognizer = Self.recognizer(for: SpeechModel.language)
             guard let recognizer, recognizer.isAvailable else { error = "Speech recognition isn't available right now"; return }
+            guard recognizer.supportsOnDeviceRecognition else {
+                error = "On-device recognition is unavailable. Choose a supported language in Voice."
+                return
+            }
         }
         recording += 1
+        segmentFailures = 0
+        dictionary = VoiceWord.current
         isTranscribing = false
         transcript = ""
         committed = ""
@@ -169,6 +275,7 @@ final class Voice: ObservableObject {
                 let level = CGFloat(min(1, max(0, (20 * log10(max(rms, 1e-6)) + 50) / 40)))
                 Task { @MainActor in
                     guard let self, self.isListening else { return }
+                    if level > 0.3 { self.lastVoiced = Date() }
                     self.level = self.level * 0.6 + level * 0.4
                     self.onLevel(self.level)
                 }
@@ -191,6 +298,9 @@ final class Voice: ObservableObject {
             return
         }
         isListening = true
+        startupTimeout?.cancel()
+        startupTimeout = nil
+        starting = false
         lastChange = Date()
         if native, #available(macOS 26.0, *) {
             startTranscription()
@@ -199,22 +309,32 @@ final class Voice: ObservableObject {
         }
 
         silenceTimer?.invalidate()
-        let opened = Date()
-        if autoStop {
-            // Hands-free: stop after a real pause once something has been said.
-            silenceTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    guard let self, self.isListening else { return }
-                    if let giveUpAfter, self.transcript.isEmpty, Date().timeIntervalSince(opened) > giveUpAfter {
-                        self.cancel()
-                        self.onGaveUp()
-                        return
-                    }
-                    guard !self.transcript.isEmpty, Date().timeIntervalSince(self.lastChange) > 2.0 else { return }
-                    self.stop()
+        let opened = ContinuousClock.now
+        silenceTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.isListening else { return }
+                guard self.engine.isRunning else {
+                    self.interrupted("The microphone disconnected.")
+                    return
                 }
+                let expired = autoStop && self.transcript.isEmpty && ContinuousClock.now >= opened.advanced(by: .seconds(giveUpAfter ?? 20))
+                if expired || Safety.screenLocked {
+                    self.abort()
+                    return
+                }
+                guard autoStop, InstantCommand.endpoint(text: self.transcript, quiet: Date().timeIntervalSince(self.lastVoiced),
+                    unchanged: Date().timeIntervalSince(self.lastChange), dictating: self.draftOwner != nil || self.isFollowUp) else { return }
+                self.stop()
             }
         }
+    }
+
+    /// A locked or sleeping session must not deliver a partial dictation as a command on wake.
+    func abort() {
+        guard busy || draftOwner != nil else { return }
+        let drafting = draftOwner != nil
+        cancel()
+        if !drafting { onGaveUp() }
     }
 
     // MARK: The Mac's speech model (macOS 26)
@@ -224,16 +344,16 @@ final class Voice: ObservableObject {
         feed.hold()
         let feed = self.feed
         let id = recording
-        transcription = Task {
+        transcription = Task { [weak self] in
             let session = await SpeechModel.shared.start { [weak self] text in
                 Task { @MainActor in
                     guard let self, self.recording == id else { return }
                     self.heard(text)
                 }
             }
-            if self.recording != id {
+            guard let self, self.recording == id, !Task.isCancelled else {
                 // A newer recording owns the feed now: this session is orphaned.
-                (session as? Transcription)?.cancel()
+                session?.cancel()
                 return nil
             }
             if let session {
@@ -243,7 +363,12 @@ final class Voice: ObservableObject {
                 self.transcription = nil
                 feed.reset()
                 self.recognizer = Self.recognizer(for: SpeechModel.language)
-                if let recognizer = self.recognizer { self.startSegment(recognizer) }
+                guard SFSpeechRecognizer.authorizationStatus() == .authorized,
+                      let recognizer = self.recognizer, recognizer.supportsOnDeviceRecognition, recognizer.isAvailable else {
+                    self.interrupted("On-device speech is unavailable.")
+                    return nil
+                }
+                self.startSegment(recognizer)
             }
             return session as AnyObject?
         }
@@ -270,11 +395,9 @@ final class Voice: ObservableObject {
             isTranscribing = false
             guard !delivered else { return }
             delivered = true
-            let final = NameHints.correct((text.isEmpty ? transcript : text).trimmingCharacters(in: .whitespacesAndNewlines))
-            if !final.isEmpty {
-                transcript = final
-                onFinal(final)
-            }
+            let final = corrected(text.isEmpty ? transcript : text)
+            if !final.isEmpty { transcript = final }
+            finishText(final)
         }
     }
 
@@ -285,9 +408,9 @@ final class Voice: ObservableObject {
     private func startSegment(_ recognizer: SFSpeechRecognizer) {
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
-        if recognizer.supportsOnDeviceRecognition { request.requiresOnDeviceRecognition = true }
+        request.requiresOnDeviceRecognition = true
         request.addsPunctuation = true
-        request.contextualStrings = NameHints.vocabulary   // the user's people, chats and places
+        request.contextualStrings = Array((dictionary.map(\.spelling) + NameHints.vocabulary).prefix(100))
         self.request = request
         let id = recording
         feed.set(request)
@@ -299,6 +422,7 @@ final class Voice: ObservableObject {
                 if let result {
                     let text = result.bestTranscription.formattedString
                     if text != self.partial {
+                        self.segmentFailures = 0
                         self.partial = text
                         self.lastChange = Date()
                         self.updateTranscript()
@@ -311,6 +435,11 @@ final class Voice: ObservableObject {
                 }
                 if err != nil {
                     self.commitPartial()
+                    self.segmentFailures += 1
+                    if self.isListening, self.segmentFailures >= 3 {
+                        self.interrupted("Speech recognition was interrupted.")
+                        return
+                    }
                     if self.isListening { self.startSegment(recognizer) } else { self.deliver(id) }
                 }
             }
@@ -331,11 +460,18 @@ final class Voice: ObservableObject {
 
     /// Stops listening and delivers what was heard.
     func stop() {
+        if starting {
+            let drafting = draftOwner != nil
+            cancel()
+            if !drafting { onGaveUp() }
+            return
+        }
         guard isListening else { return }
         if #available(macOS 26.0, *), let transcription {
             finishTranscription(transcription)
             return
         }
+        isTranscribing = true
         request?.endAudio()
         // Give the recognizer a moment to finalize the last words (its final result delivers sooner if it comes).
         let id = recording
@@ -344,8 +480,16 @@ final class Voice: ObservableObject {
     }
 
     func cancel() {
+        recording += 1
+        startupTimeout?.cancel()
+        startupTimeout = nil
+        starting = false
+        draftOwner = nil
+        draftCompletion = nil
+        isTranscribing = false
         startRequest += 1   // a permission prompt still open must not start this recording after all
         delivered = true
+        request = nil
         recognition?.cancel()
         if let transcription {
             self.transcription = nil
@@ -361,7 +505,7 @@ final class Voice: ObservableObject {
         silenceTimer?.invalidate()
         isFollowUp = false
         if engine.isRunning { engine.stop() }
-        engine.inputNode.removeTap(onBus: 0)
+        if isListening { engine.inputNode.removeTap(onBus: 0) }
         isListening = false
         level = 0
         onLevel(0)
@@ -376,8 +520,9 @@ final class Voice: ObservableObject {
         request = nil
         feed.set(nil)
         commitPartial()
-        let final = NameHints.correct(transcript.trimmingCharacters(in: .whitespacesAndNewlines))
-        if !final.isEmpty { onFinal(final) }
+        let final = corrected(transcript)
+        isTranscribing = false
+        finishText(final)
     }
 }
 

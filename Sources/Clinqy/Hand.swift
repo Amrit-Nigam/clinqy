@@ -236,8 +236,15 @@ final class Hand {
         guard Self.isTextRole(el.role) else { return refuse("the requested element is not a text input; look again before typing") }
         guard let window = requested ?? WindowSnapshot.capture(app), window.pid == app.processIdentifier,
               el.windowID == nil || el.windowID == window.windowID,
-              requested.map { el.observationID == $0.id } ?? true else { return refuse("the field belongs to another observation; look again") }
+              requested.map({ el.observationID == $0.id }) ?? true else { return refuse("the field belongs to another observation; look again") }
         if let why = window.staleness(includeContent: true) { return refuse(why) }
+        // A fresh AppKit window can already have its editor focused. Setting
+        // AXFocused again may rebuild the editor between observation and input.
+        // Only reuse exact app focus in this pinned window, never a descendant.
+        if Background.active, !Task.isCancelled, window.containsElement(el.element),
+           Self.appFocusRelation(el.element, in: app) == .target {
+            return nil
+        }
         await buddy.travel(to: el.center, framing: el.frame)
         guard !Task.isCancelled else { return "Stopped" }
         if Efficiency.humanMotion { try? await Task.sleep(for: .milliseconds(90)) }

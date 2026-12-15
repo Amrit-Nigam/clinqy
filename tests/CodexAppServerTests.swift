@@ -24,6 +24,15 @@ import Foundation
                 try await Task.sleep(for: .milliseconds(20))
             }
         }
+        let streamed = session("stream")
+        let (updates, writer) = AsyncStream<String>.makeStream()
+        let answer = try await streamed.send("stream", image: nil) { writer.yield($0) }
+        writer.finish()
+        var emitted = [String]()
+        for await value in updates { emitted.append(value) }
+        check(emitted.first == "Reply " && emitted.last == answer && emitted.allSatisfy { answer.hasPrefix($0) },
+              "only matching final-answer deltas stream before completion")
+        await streamed.close()
         let server = session("success")
         check(try await server.send("First input", image: Data([1, 2, 3]).base64EncodedString()) == "Reply 1", "collects only matching final turn")
         check(try await server.send("Second input", image: nil) == "Reply 2", "reuses live conversation")
@@ -56,7 +65,7 @@ import Foundation
         check(try await early.send("Early first", image: nil) == "Early 1", "buffers events before RPC acknowledgement")
         check(try await early.send("Early second", image: nil) == "Early 2", "rejects old turn completion before acknowledgement")
         await early.close()
-        for mode in ["unsafe", "unsafe-ack", "new-server", "drop", "tool", "tool-item", "subagent-item", "failed", "wait"] {
+        for mode in ["unsafe", "unsafe-ack", "new-server", "drop", "tool", "tool-item", "subagent-item", "commentary-only", "failed", "wait"] {
             let failing = session(mode, timeout: 2)
             do { _ = try await failing.send("Do not replay", image: nil); preconditionFailure("accepted " + mode) }
             catch {

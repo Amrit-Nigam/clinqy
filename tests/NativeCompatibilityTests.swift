@@ -18,12 +18,8 @@ private final class CaptureProbe: @unchecked Sendable {
 // This fixture creates native AppKit windows rather than a browser.
 enum Launcher { static func isBrowser(_ app: NSRunningApplication) -> Bool { false } }
 
-// Fixture controls contain only test strings; production redaction is irrelevant to this isolated driver probe.
-enum Safety {
-    static func redacted(_ value: String?, role: String, subrole: String?) -> String? { value }
-    static func redacted(_ value: String?, of element: AXUIElement) -> String? { value }
-    static func isSecureField(_ element: AXUIElement) -> Bool { false }
-}
+// Keep production secure-input and screen-lock checks in the standalone probe.
+extension NSRunningApplication { var cleanName: String? { localizedName } }
 
 @MainActor private final class FixtureLabeledField: NSTextField {
     weak var caption: NSTextField?

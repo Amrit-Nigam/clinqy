@@ -27,19 +27,8 @@ final class AgySession: @unchecked Sendable {
         }
     }
 
-    static var agyPath: String? {
-        if let explicit = Config.value("AGY_PATH") { return explicit }
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        return ["\(home)/.local/bin/agy", "/opt/homebrew/bin/agy", "/usr/local/bin/agy"]
-            .first { FileManager.default.isExecutableFile(atPath: $0) }
-    }
-
-    static var claudePath: String? {
-        if let explicit = Config.value("CLAUDE_PATH") { return explicit }
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        return ["\(home)/.local/bin/claude", "/opt/homebrew/bin/claude", "/usr/local/bin/claude", "\(home)/.claude/local/claude"]
-            .first { FileManager.default.isExecutableFile(atPath: $0) }
-    }
+    static var agyPath: String? { CLIEnvironment.resolve("agy", explicit: Config.value("AGY_PATH")) }
+    static var claudePath: String? { CLIEnvironment.resolve("claude", explicit: Config.value("CLAUDE_PATH")) }
 
     let sessionProvider: Provider
     let sessionModel: String
@@ -141,13 +130,13 @@ final class AgySession: @unchecked Sendable {
     }
 
     /// `effort` overrides the configured reasoning effort (AGY_EFFORT / CLAUDE_EFFORT) for this session.
-    init(system: String, model: String, provider: Provider = Provider.current, effort: String? = nil, timeout: TimeInterval = 120) throws {
+    init(system: String, model: String, provider: Provider = Provider.current, effort: String? = nil, timeout: TimeInterval = 120, requiresToolIsolation: Bool = false) throws {
         self.turnTimeout = max(0.01, timeout)
         self.systemPrompt = system
         self.sessionProvider = provider
         self.sessionModel = provider.model(model)
         if provider != .agyCLI && provider != .claudeCLI {
-            api = try APIChat(provider: provider, system: system, model: model, effort: effort)
+            api = try APIChat(provider: provider, system: system, model: model, effort: effort, requiresToolIsolation: requiresToolIsolation)
             effortArg = effort
             return
         }
@@ -155,6 +144,9 @@ final class AgySession: @unchecked Sendable {
         guard let path else { throw BrainError.notInstalled }
         let execName = URL(fileURLWithPath: path).lastPathComponent
         isAgy = (provider == .agyCLI) || (execName == "agy")
+        if requiresToolIsolation && isAgy {
+            throw BrainError.failed("Text-only mode requires a provider with tools disabled. Choose another provider in Settings.")
+        }
         // The agent's sessions (Brain's and FastLane's rules start with the agent prompt) get the agent addendum;
         // the rest (think, memory tidy, skills, connection checks) are only told not to use the CLI's tools.
         if isAgy { systemPrompt = system + ((system.hasPrefix(AgentPrompt.system) || system.hasPrefix(AgentPrompt.compactControl)) ? Self.agyAddendum : Self.agyPlainAddendum) }
@@ -195,10 +187,7 @@ final class AgySession: @unchecked Sendable {
             ]
         }
 
-        var env = ProcessInfo.processInfo.environment
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        env["PATH"] = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-        process.environment = env
+        process.environment = CLIEnvironment.child(for: path)
         process.currentDirectoryURL = tempDir
         guard fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) != -1 else {
             throw BrainError.failed("Could not configure safe model-process input")
@@ -621,10 +610,24 @@ enum Brain {
     }
 
     static func prewarm() {
+        if Provider.resolvingAutomaticChoice {
+            Task {
+                await Provider.refreshLoginsAsync()
+                prepareSession()
+            }
+            return
+        }
+        prepareSession()
+    }
+
+    private static func prepareSession() {
         let prompt = AgentPrompt.controlSystem
-        if warm?.isAlive == true, warmPrompt == prompt { return }
+        let provider = Provider.current
+        let model = defaultModel(for: provider)
+        if let warm, warm.isAlive, warmPrompt == prompt,
+           warm.sessionProvider == provider, warm.sessionModel == provider.model(model) { return }
         warm?.close()
-        warm = try? AgySession(system: prompt, model: model)
+        warm = try? AgySession(system: prompt, model: model, provider: provider)
         warmPrompt = prompt
     }
 

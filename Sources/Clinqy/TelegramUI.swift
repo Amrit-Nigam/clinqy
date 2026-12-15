@@ -211,6 +211,7 @@ struct RunCardModel: Equatable {
     var shortID: String
     var title: String
     var phase: CardPhase
+    var callbackID: String? = nil
     /// "Mac", "Scheduled", "MCP/CLI"; nil for Telegram-started runs.
     var source: String? = nil
     var background = true
@@ -230,6 +231,7 @@ struct RunCardModel: Equatable {
     var link: String? = nil
     var options: [String] = []
     var questionKey: String? = nil
+    var requiresQuestionReply = false
     var hasResult = false
     var canRunAgain = true
 }
@@ -237,6 +239,33 @@ struct RunCardModel: Equatable {
 enum RunCard {
     static let captionLimit = 1024
     static let textLimit = 4096
+
+    /// Counts and phase only. No task names, questions, narration, URLs or quoted user text.
+    static func progress(_ m: RunCardModel) -> String {
+        var text = "#\(m.shortID) · \(m.phase.label) · step \(m.step)"
+        if !m.checklist.isEmpty { text += " · \(m.checklist.filter(\.complete).count)/\(m.checklist.count) checked" }
+        return text
+    }
+
+    static func compact(_ m: RunCardModel) -> String {
+        let heading = TelegramHTML.bold("Live") + " " + TelegramHTML.escape(progress(m))
+        return m.phase.finished ? heading : heading + "\nAutomatic attachments off. /live off \(m.shortID) restores normal sharing."
+    }
+
+    static func compactControls(_ m: RunCardModel) -> [[TGButton]] {
+        guard !m.phase.finished else { return [] }
+        func button(_ title: String, _ action: CardAction) -> TGButton {
+            .callback(title, CallbackData.control(m.callbackID ?? m.shortID, action))
+        }
+        let stop = button("Stop", .stop)
+        switch m.phase {
+        case .working: return [[button("Pause", .pause), button("Take over", .takeover), stop]]
+        case .paused: return [[button("Resume", .resume), button("Take over", .takeover), stop]]
+        case .takenOver: return [[button("Hand back", .handback), stop]]
+        case .waiting, .waitingPrivate: return [[button("Open on Mac", .open), stop]]
+        default: return [[stop]]
+        }
+    }
 
     /// Card HTML within `limit` (caption 1024 once the card carries a photo, otherwise 4096), measured as Telegram does
     /// after parsing entities; escaping is accounted for by measuring the escaped text, which is never shorter.
@@ -258,6 +287,7 @@ enum RunCard {
         switch m.phase {
         case .waiting:
             if let action = m.action, !action.isEmpty { lines.append("❓ " + TelegramHTML.escape(TelegramText.clip(action, actionLength))) }
+            if m.requiresQuestionReply { lines.append(TelegramHTML.italic("Reply to the question message or choose an option there.")) }
             if let note = m.note { lines.append("⏱ " + TelegramHTML.escape(note)) }
         case .waitingPrivate:
             lines.append(TelegramHTML.escape("Private input needed — answer it on your Mac. Don't send passwords or codes here."))
@@ -304,12 +334,13 @@ enum RunCard {
 
     /// Buttons for the card, by phase. Answers come first while waiting; finished cards offer what's useful next.
     static func keyboard(_ m: RunCardModel) -> [[TGButton]] {
-        let id = m.shortID
+        let id = m.callbackID ?? m.shortID
         func c(_ text: String, _ action: CardAction) -> TGButton { .callback(text, CallbackData.control(id, action)) }
         switch m.phase {
         case .queued: return [[c("📸 Screenshot", .screenshot), c("⏹ Stop", .stop)]]
         case .working: return [[c("⏸ Pause", .pause), c("📸 Screenshot", .screenshot), c("⏹ Stop", .stop)]]
         case .waiting:
+            if m.requiresQuestionReply { return [[c("🖥 Open on Mac", .open), c("⏹ Stop", .stop)]] }
             var rows = answerRows(m.options, key: m.questionKey, max: 4)
             rows.append([c("⏭ Skip", .skip), c("🖥 Open on Mac", .open)])
             return rows
@@ -336,6 +367,8 @@ enum RunCard {
 
 /// The question message: notifies (unlike the silent card), carries the options, Skip and Open on Mac.
 enum QuestionMessage {
+    static func isPrompt(_ text: String) -> Bool { text.hasPrefix("🙋 Input needed · ") }
+
     static func render(shortID: String, title: String, text: String, sensitive: Bool, note: String?, paused: Bool,
                        options: [String], limit: Int = RunCard.textLimit) -> String {
         var lines = ["🙋 " + TelegramHTML.bold("Input needed") + " · " + TelegramHTML.escape(title)]
@@ -354,15 +387,16 @@ enum QuestionMessage {
         let html = lines.joined(separator: "\n\n")
         if html.utf16.count <= limit { return html }
         // Too long for one message (a caption): keep the head and point at the full text that follows.
+        let visibleText = sensitive ? "Private input needed. Answer on your Mac." : text
         return "🙋 " + TelegramHTML.bold("Input needed") + " · " + TelegramHTML.escape(TelegramText.clip(title, 60))
-            + "\n\n" + TelegramHTML.escape(TelegramText.clip(text, max(40, limit - 300)))
+            + "\n\n" + TelegramHTML.escape(TelegramText.clip(visibleText, max(40, limit - 300)))
     }
 
-    static func keyboard(shortID: String, key: String, options: [String], sensitive: Bool) -> [[TGButton]] {
+    static func keyboard(shortID: String, key: String, options: [String], sensitive: Bool, requiresReply: Bool = false) -> [[TGButton]] {
         func c(_ text: String, _ action: CardAction) -> TGButton { .callback(text, CallbackData.control(shortID, action)) }
         if sensitive { return [[c("🖥 Open on Mac", .open), c("⏹ Stop", .stop)]] }
         var rows = RunCard.answerRows(options, key: key, max: 8)
-        rows.append([c("⏭ Skip", .skip), c("🖥 Open on Mac", .open)])
+        rows.append(requiresReply ? [c("🖥 Open on Mac", .open), c("⏹ Stop", .stop)] : [c("⏭ Skip", .skip), c("🖥 Open on Mac", .open)])
         return rows
     }
 }
@@ -449,15 +483,57 @@ enum TapToast {
 
 // MARK: - Commands and quick replies
 
+/// A text conversation never enters task routing, even if the quoted answer looks
+/// like a workflow, a mode choice or a pending action approval.
+struct TelegramTextRequest: Equatable {
+    enum Mode: String, CaseIterable {
+        case ask = "Ask"
+        case draft = "Draft"
+        case guide = "Guide"
+        var header: String { rawValue + " · text only" }
+    }
+    let mode: Mode
+    let prompt: String
+    var reference: String?
+
+    static func parse(_ raw: String, replyingTo quoted: String? = nil) -> Self? {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = text.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+        let command = parts.first?.split(separator: "@").first?.lowercased() ?? ""
+        let reference = quoted.flatMap { value in
+            Mode.allCases.first { value.hasPrefix($0.header + "\n") }
+        }
+        if let mode = Mode.allCases.first(where: { command == "/" + $0.rawValue.lowercased() }) {
+            let body = parts.count > 1 ? String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            return Self(mode: mode, prompt: body, reference: reference == nil ? nil : quoted)
+        }
+        guard !text.hasPrefix("/") else { return nil }
+        if let reference { return Self(mode: reference, prompt: text, reference: quoted) }
+        if text.range(of: #"^how (?:do|would|can|should) I\s"#, options: [.regularExpression, .caseInsensitive]) != nil {
+            return Self(mode: .guide, prompt: text)
+        }
+        return nil
+    }
+}
+
 enum TelegramCommands {
     /// Registered with setMyCommands at startup so the command menu is populated.
     static let menu: [(String, String)] = [
         ("new", "Start a task (add foreground: to use the screen)"),
+        ("ask", "Ask a question without taking action"),
+        ("draft", "Write a draft here, without sending it elsewhere"),
+        ("guide", "Explain a task step by step without acting"),
         ("status", "Active runs"),
+        ("live", "Compact controls without automatic attachments · /live off to restore"),
+        ("watch", "Progress notices for one run · /watch off to stop"),
+        ("agent", "Save a draft with /agent Name: request"),
+        ("schedule", "Propose a schedule for Mac review · /schedule tomorrow at 9am | request"),
         ("runs", "Recent runs and results"),
+        ("note", "Save a private text note on your Mac"),
+        ("file", "Preview a file from Work before sending it"),
         ("screenshot", "Screenshot of the selected run"),
         ("pause", "Pause the selected run"),
-        ("resume", "Resume the selected run"),
+        ("resume", "Resume a paused run or inspect an interrupted run by ID"),
         ("takeover", "Pause and show it on your Mac"),
         ("handback", "Let it continue after you're done"),
         ("stop", "Stop the selected run (/stop all)"),
@@ -467,15 +543,26 @@ enum TelegramCommands {
     static var json: [[String: String]] { menu.map { ["command": $0.0, "description": $0.1] } }
 
     static let help = """
-    Send a task in plain words — it runs in the background on your Mac. Start with “foreground:” to use the screen.
-    Photos and files you send are attached to the task.
+    Write here
+    /ask · /draft · /guide — text replies only
+    Add a file with a caption. /stop reply cancels writing.
+    /note some text — save in Today on your Mac
+    /file latest brief — preview a Work document before sharing
 
-    Each run has one live card. Reply to a card to add instructions, or with “pause”, “continue” or “stop”. Reply to a question (or tap an option) to answer it.
-
-    /new — start a task (recent ones as quick replies)
-    /status — active runs · /runs — recent results
+    Run a Mac task
+    /new followed by a task — choose Background or Normal
+    /status — active tasks · /runs — recent results
+    Reply to a task card or add its ID, like /pause ab12cd34.
     /pause · /resume · /takeover · /handback · /stop
-    /screenshot · /result — selected run
+    /screenshot · /result — check a task
+    /watch — progress notices · /watch off
+    /live — compact controls, no automatic attachments · /live off
+    Reply to a question or tap an option to answer it.
+
+    Save for review on your Mac
+    Enable Workspace drafts in Clinqy → Telegram first.
+    /agent Name: request
+    /schedule tomorrow at 9am | request
     """
 }
 

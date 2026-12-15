@@ -3,8 +3,8 @@
 const URL_ = "ws://127.0.0.1:47823";
 // This script's own version, kept equal to manifest.json's. Chrome can keep running an older copy of the worker after
 // a reload (the manifest is re-read, the script isn't), so the app checks this one, not the manifest's.
-const SCRIPT_VERSION = "1.9.16";
-const SCRIPT_BUILD = "2026-12-annotations-2";
+const SCRIPT_VERSION = "1.9.17";
+const SCRIPT_BUILD = "2026-12-capture-3";
 const CAPABILITIES = ["document-tokens", "task-ownership", "condition-waits", "activity-phases", "cooperative-cancellation", "upload-readback", "html-range-state", "effect-receipts", "adopted-tabs", "anchored-annotations"];
 let socket = null;
 let retry = 1000;
@@ -819,13 +819,21 @@ if (chrome.debugger) {
   chrome.debugger.onEvent.addListener(onDebuggerEvent);
 }
 
+async function requireControlledTab(tabId) {
+  assertRequestLive(tabId);
+  if (userReleased.has(tabId)) throw new Error(releasedMessage(tabId));
+  const mine = await openedTabs();
+  if (!mine.has(tabId) && !(await isAdopted(tabId))) throw new Error("tab " + tabId + " wasn't opened by Clinqy, so it isn't driven in the background");
+  assertRequestLive(tabId);
+  if (userReleased.has(tabId)) throw new Error(releasedMessage(tabId));
+}
+
 async function cdp(tabId, method, params = {}) {
   assertRequestLive(tabId);
   if (userReleased.has(tabId)) throw new Error(releasedMessage(tabId));
   if (!attached.has(tabId)) {
-    const mine = await openedTabs();
     // Only Clinqy's own tabs, or a tab the user's request handed over for this run (adoptTab), are ever attached.
-    if (!mine.has(tabId) && !(await isAdopted(tabId))) throw new Error("tab " + tabId + " wasn't opened by Clinqy, so it isn't driven in the background");
+    await requireControlledTab(tabId);
     if (!chrome.debugger) throw new Error("reload the Clinqy extension to allow this action");
     try { await chrome.debugger.attach({ tabId }, "1.3"); }
     catch (e) { if (!/already attached/i.test(String(e && e.message || e))) throw e; }
@@ -1338,6 +1346,11 @@ async function handleCommand(msg) {
     return { closed: null };
   }
   if (msg.cmd === "newTab") return await foregroundTab(msg);
+  // Check before even touching the page's overlays or resolving an implicit active tab.
+  if (msg.cmd === "captureTask") {
+    if (msg.tabId == null) throw new Error("task screenshot requires an explicit tab");
+    await requireControlledTab(Number(msg.tabId));
+  }
   // Every action is pinned to its explicit observed tab when available.
   const tab = msg.tabId != null ? await chrome.tabs.get(Number(msg.tabId)) : await activeTab();
   const request = runningRequests.get(msg.id);
@@ -1374,8 +1387,6 @@ async function handleCommand(msg) {
     return { focused: !!win.focused, text: found || "" };
   }
   if (msg.cmd === "captureTask") {
-    // The debugger helper only accepts tabs opened by Clinqy. Never activate a tab or capture the user's display.
-    if (msg.tabId == null) throw new Error("task screenshot requires an explicit tab");
     // Our task feedback is not page evidence. Hide it only for capture, restoring even on CDP failure.
     let captured;
     try {

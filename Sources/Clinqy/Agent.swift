@@ -5,6 +5,11 @@ import UniformTypeIdentifiers
 /// the buddy carries them out the way a person would (travel, point, click, type) → report → repeat.
 @MainActor
 final class Agent: ObservableObject {
+    /// A local approval cannot carry across a screen lock, sleep or user switch,
+    /// including when a background task wakes after the session is unlocked.
+    private static var approvalSession = UUID()
+    static func expireConnectionApprovals() { approvalSession = UUID() }
+
     enum Phase: Equatable { case idle, listening, thinking, acting, waiting, done, failed }
 
     /// Something Clinqy needs from the user before it can go on (details, a choice, a confirmation).
@@ -12,6 +17,13 @@ final class Agent: ObservableObject {
         let text: String
         let options: [String]
         let sensitive: Bool
+        let localOnly: Bool
+        let requiresTelegramReply: Bool
+
+        init(text: String, options: [String], sensitive: Bool, localOnly: Bool = false, requiresTelegramReply: Bool = false) {
+            self.requiresTelegramReply = requiresTelegramReply || sensitive || !options.isEmpty
+            self.text = text; self.options = options; self.sensitive = sensitive; self.localOnly = localOnly
+        }
     }
 
     struct Step: Identifiable {
@@ -36,6 +48,7 @@ final class Agent: ObservableObject {
 
     /// Captures the exact worker tab/window without selecting it or reading the user's foreground desktop.
     func telegramScreenshot() async -> Data? {
+        guard !Safety.screenLocked else { return nil }
         if let context = executionContext, TaskExecution.current !== context {
             return await TaskExecution.$current.withValue(context) { await telegramScreenshot() }
         }
@@ -149,6 +162,7 @@ final class Agent: ObservableObject {
         }
     }
     var enqueueNewRequest: ((String) -> Bool)?
+    var addressWorkspace: ((String) -> Bool)?
     @discardableResult func submitNewRequest(_ raw: String) -> Bool {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, enqueueNewRequest?(text) == true else { return false }
@@ -167,7 +181,15 @@ final class Agent: ObservableObject {
         if let context = executionContext { return TaskExecution.$current.withValue(context) { Background.tab ?? completedBrowserTab } }
         return Background.tab ?? completedBrowserTab
     }
+    private var commandHistoryEligible: Bool {
+        !usedConnectionContext && !externalRun && TaskStore.shared.record(taskRecordID)?.localCommand == true
+    }
     private var telegramOwned: Bool { taskRecordID.flatMap { TaskStore.shared.record($0) }?.source == .telegram }
+    private var phoneReview: Bool { telegramOwned || Telegram.shared.hasCard(for: taskRecordID) }
+    private var includeWorkspaceHistory: Bool {
+        guard let record = TaskStore.shared.record(taskRecordID) else { return false }
+        return !record.isScheduled || record.includeChatHistory == true
+    }
     var shouldDispatchBrowserInput: Bool { dispatchBrowserTask != nil && BackgroundRouting.lane(for: input) == .browserJob }
     private let buddy: Buddy
     private let hand: Hand
@@ -175,7 +197,15 @@ final class Agent: ObservableObject {
     private var session: AgySession?
     /// Owned by one run; workers never share this Agent's mutable UI context.
     private var delegation: DelegationPool?
+    private var discoveredMCPTools: [UUID: [String: ConnectedMCPTool]] = [:]
+    private var declinedConnectionCalls = Set<String>()
+    private(set) var usedConnectionContext = false
+    private var preparedConnectionAction: (task: UUID?, action: UUID)?
     fileprivate var started = Date()
+    private var historyEntryID = UUID()
+    var finishedHistoryEntry: History.Entry? {
+        History.shared.entries.first(where: { $0.id == historyEntryID })
+    }
     /// Whether this task already opened a browser tab (so later website visits reuse it).
     private var openedTab = false
     /// For InabilityFinishPolicy: inputs delivered this run, failures to get the run's own task surface (background tab /
@@ -287,25 +317,30 @@ final class Agent: ObservableObject {
     }
 
     /// Pauses for the user's answer to `text` (nil = no answer / cancelled).
-    private func askUser(_ text: String, options: [String] = [], sensitive: Bool = false) async -> String? {
+    private func askUser(_ text: String, options: [String] = [], sensitive: Bool = false, localOnly: Bool = false, requiresTelegramReply: Bool = false) async -> String? {
         if qa != nil { return options.first }   // tests run unattended: take the first (go-ahead) option
         askCount += 1
         let previous = phase
         phase = .waiting
         WorkingBadge.shared.update(status: "Waiting for your answer", waiting: true)
         await BrowserBridge.shared.updateActivityStatus("paused")
-        TaskStore.shared.update(taskRecordID, state: .waiting, stage: sensitive ? "Waiting for private input" : text)
+        guard !Task.isCancelled, isRunning else { return nil }
+        let stage = localOnly ? "Review the connection request in Clinqy" : sensitive ? "Waiting for private input" : text
+        TaskStore.shared.update(taskRecordID, state: .waiting, stage: stage)
         // Waiting on the user isn't a hang: say so in the log, and keep the buddy's bubble up until they answer.
-        log("  waiting for your answer: \(sensitive ? "(hidden)" : String(text.prefix(120)))")
+        log("  waiting for your answer: \(sensitive || localOnly ? "(hidden)" : String(text.prefix(120)))")
         // A background run comes back to the user to ask.
         if runBackground, !isolatedBrowserJob { buddy.quiet = true; buddy.goHome() }
         buddy.bubble("need your input", for: 600)
-        question = Question(text: text, options: options, sensitive: sensitive)
+        let pending = Question(text: text, options: options, sensitive: sensitive, localOnly: localOnly,
+                               requiresTelegramReply: requiresTelegramReply || Self.isConfirmation(text))
+        question = pending
         onQuestion()
         if runBackground, !isolatedBrowserJob {
-            Notifier.ask(text, options: options, sensitive: sensitive, note: RunSupervisor.shared.pendingQuestion(taskRecordID)?.note)
+            Notifier.ask(localOnly ? stage : text, options: localOnly ? [] : options, sensitive: sensitive || localOnly,
+                         note: RunSupervisor.shared.pendingQuestion(taskRecordID)?.note)
         }
-        if telegramOwned { Telegram.shared.ask(text, options: options, sensitive: sensitive, from: self) }
+        if telegramOwned, !localOnly { Telegram.shared.ask(text, options: options, sensitive: sensitive, requiresReply: pending.requiresTelegramReply, from: self) }
         let reply = await withCheckedContinuation { answerWaiter = $0 }
         buddy.bubble(nil)
         guard !Task.isCancelled, isRunning else { return nil }
@@ -313,7 +348,7 @@ final class Agent: ObservableObject {
         if !Task.isCancelled { phase = previous == .waiting ? .acting : previous }
         TaskStore.shared.update(taskRecordID, state: .running, stage: "Continuing after your answer")
         // An answered question completes the plan's matching "ask the user …" step (never the plan approval itself).
-        if let reply, !sensitive, !QuestionPolicy.isTimeoutDefault(reply), !text.hasPrefix("Here's my plan") {
+        if let reply, !sensitive, !localOnly, !QuestionPolicy.isTimeoutDefault(reply), !text.hasPrefix("Here's my plan") {
             answeredQuestions.append(.init(question: text, reply: reply))
             resolveAnsweredOutcomes()
         }
@@ -404,13 +439,16 @@ final class Agent: ObservableObject {
             log("  not asking again: the user declined “\(earlier.label)” earlier in this run")
             return false
         }
-        guard !confirmedKinds.contains(kind), mustAsk(kind, label: label, scope: scope) else { return true }
+        let remote = phoneReview
+        guard remote || !confirmedKinds.contains(kind), mustAsk(kind, label: label, scope: scope) else { return true }
         let what = String(label.prefix(80))
-        let reply = await askUser("About to click “\(what)”. Go ahead?", options: AskingPolicy.confirmOptions(scopeName: scope.key == nil ? nil : scope.name))
+        let reply = await askUser("About to click “\(what)”. Go ahead?", options: AskingPolicy.confirmOptions(scopeName: remote || scope.key == nil ? nil : scope.name), requiresTelegramReply: true)
         guard let reply, !QuestionPolicy.isTimeoutDefault(reply), Safety.isYes(reply) else {
             if !Task.isCancelled { noteDeclined(kind: kind, label: label, scope: scope.key, timedOut: reply.map(QuestionPolicy.isTimeoutDefault) ?? true) }
             return false
         }
+        // An answer delivered through a phone card is scoped to this one control.
+        if remote || phoneReview { return !AskingPolicy.isAlways(reply) }
         if AskingPolicy.isAlways(reply), let key = scope.key {
             if alwaysAllow.add(kind.rawValue, scope: key) { log("  will not ask again before “\(kind.label)” on \(scope.name ?? key)") }
             else { log("  couldn't save the always-allow rule for \(scope.name ?? key)") }
@@ -452,7 +490,7 @@ final class Agent: ObservableObject {
             return nil
         }
         let steps = outcomeChecklist.filter { $0.supersededAt == nil }.map(\.title)
-        let reply = await askUser(PlanGate.question(request: request, steps: steps), options: PlanGate.options)
+        let reply = await askUser(PlanGate.question(request: request, steps: steps), options: PlanGate.options, requiresTelegramReply: true)
         guard !Task.isCancelled else { return "Stopped" }
         switch PlanGate.interpret(reply, timedOut: reply.map(QuestionPolicy.isTimeoutDefault) ?? true) {
         case .approve:
@@ -504,10 +542,11 @@ final class Agent: ObservableObject {
             if let earlier = declined.matching(kind: kind, label: label, scope: scope.key) { return DeclinedActions.refusal(earlier) }
             guard mustAsk(kind, label: label, scope: scope) else { return nil }
             // A Telegram reviewer never inherits an earlier yes; locally one yes covers the run.
-            if telegramOwned {
+            if phoneReview {
                 guard let ok = await reviewBeforeSubmit(page) else {
                     return "Couldn't read the form for your Telegram review. Do not submit; report this and ask the user to check it on the Mac."
                 }
+                telegramApprovedForm = nil // consume the exact reviewed form on the submit attempt
                 if !ok, reviewTimedOut { noteDeclined(kind: kind, label: label, scope: scope.key, timedOut: true) }
                 return ok ? nil : editedReview
             }
@@ -602,7 +641,7 @@ final class Agent: ObservableObject {
 
     /// Return can submit a web form just like clicking its final button. It needs the same review.
     private func approveReturn(_ page: BrowserBridge.Page?) async -> String? {
-        guard telegramOwned, let page,
+        guard phoneReview, let page,
               let submit = page.elements.first(where: { Self.acts($0.role) && Self.isFormSubmit($0.text) }) else { return nil }
         return await approve(submit.text, role: submit.role, page: page)
     }
@@ -745,9 +784,9 @@ final class Agent: ObservableObject {
             guard let q = i["q"] as? String, !q.isEmpty else { return nil }
             return (q, i["answer"] as? String ?? "")
         }
-        guard pairs.count >= (telegramOwned ? 1 : 2) else { return nil }
+        guard pairs.count >= (phoneReview ? 1 : 2) else { return nil }
         reviewedForm = true
-        if telegramOwned || runBackground {
+        if phoneReview || runBackground {
             let formKey = Telegram.formKey(url: page.url, answers: pairs)
             if telegramApprovedForm == formKey { return true }
             let cards = items.compactMap { item -> ResultCard.Item? in
@@ -767,7 +806,10 @@ final class Agent: ObservableObject {
             let approve = reply.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "submit" || Safety.isYes(reply)
             // A required field known to be empty cannot be approved by an old or generic yes.
             telegramApprovedForm = approve && missing.isEmpty ? formKey : nil
-            if telegramApprovedForm != nil { confirmedKinds.insert(.formSubmit); return true }
+            if telegramApprovedForm != nil {
+                if !phoneReview { confirmedKinds.insert(.formSubmit) }
+                return true
+            }
             confirmedKinds.remove(.formSubmit)
             reviewedForm = false
             if approve && !missing.isEmpty {
@@ -797,14 +839,15 @@ final class Agent: ObservableObject {
             return
         }
         guard let waiter = answerWaiter else { return }
+        let keepAnswer = question?.localOnly != true && question?.sensitive != true
         answerWaiter = nil
-        if telegramOwned { Telegram.shared.dismissQuestion(from: self) }
+        if phoneReview { Telegram.shared.dismissQuestion(from: self) }
         if !isolatedBrowserJob { Notifier.clearQuestion() }
         lastProgress = Date()   // time spent answering isn't "stuck"
         question = nil
         input = ""
         onAnswered()
-        if let text, !text.isEmpty, !QuestionPolicy.isTimeoutDefault(text) { userAnswers.append(text) }
+        if keepAnswer, let text, !text.isEmpty, !QuestionPolicy.isTimeoutDefault(text) { userAnswers.append(text) }
         waiter.resume(returning: text?.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
@@ -817,6 +860,7 @@ final class Agent: ObservableObject {
     /// `background`: where to work when the request itself says nothing (nil: the toggle decides). Telegram passes
     /// what the user's own words said, or true, since they're not at the screen.
     private(set) var taskRecordID: UUID?
+    private var workspaceID: UUID? { TaskStore.shared.record(taskRecordID)?.workspaceID }
     private var existingBackgroundApplication: String?
     private var existingBackgroundTabRequested = false
     private var existingBackgroundOnly: Bool { existingBackgroundApplication != nil || existingBackgroundTabRequested }
@@ -850,7 +894,12 @@ final class Agent: ObservableObject {
         let explicitBackground = forbidsForeground ? true : mode.background
         // "submit it", "continue": resolve what it continues FIRST, so the follow-up inherits that task's mode, lane
         // and browser instead of being routed on its own two words. An explicit mode in the follow-up still wins.
-        let followUp: History.Entry? = unattended || test ? nil : continuation ?? Self.recentFollowUp(request)
+        let workspaceRun = TaskStore.shared.record(taskID)?.workspaceID != nil
+        // Telegram has its own reply-to/task routing. A short phone message must never
+        // inherit the last command-bar task, its target or its execution mode.
+        let isolatedRun = TaskStore.shared.record(taskID)?.localCommand == false
+        let resuming = !auto && TaskStore.shared.record(taskID).map { $0.result != nil || $0.completedSteps > 0 } == true
+        let followUp: History.Entry? = unattended || test || workspaceRun || isolatedRun || resuming ? nil : continuation ?? Self.recentFollowUp(request)
         // Only a follow-up's own explicit mode ("in the foreground", "in arc") overrides the inherited one; "in chrome" keeps it.
         let followUpMode: Bool? = followUp == nil ? nil : FollowUpRouting.reference(request).flatMap { ref -> Bool? in
             switch ref.mode {
@@ -933,7 +982,7 @@ final class Agent: ObservableObject {
             self?.modelOverride = nil
         }
         // A saved workflow that does exactly this: replay it with no model (the model only heals a broken step).
-        if !isolatedBrowserJob, !unattended, !test, !dry, existingApplication == nil, !existingTab,
+        if !workspaceRun, !isolatedRun, !resuming, !auto, !isolatedBrowserJob, !unattended, !test, !dry, existingApplication == nil, !existingTab,
            let match = workflowFirst(request) {
             prepare(request, test: false, background: background, foregroundForbidden: forbidsForeground)
             self.modelOverride = model
@@ -1004,6 +1053,10 @@ final class Agent: ObservableObject {
         outputFiles = []
         completedBrowserTab = nil
         pendingVerification = nil
+        discoveredMCPTools.removeAll()
+        declinedConnectionCalls.removeAll()
+        usedConnectionContext = false
+        preparedConnectionAction = nil
         unconfirmedFormatting = []
         unconfirmedItems = []
         outcomeChecklist = TaskStore.shared.record(taskRecordID)?.checklist ?? []
@@ -1025,6 +1078,7 @@ final class Agent: ObservableObject {
         deliveredImageOutputs = 0; deliveredImageKeys = []; pendingVisualImage = nil; imageCompletionBlocks = 0
         requiredImageOutputs = telegramOwned ? (imageOutputRequirement ?? ImageRequest.count(request)) : 0
         started = Date()
+        historyEntryID = UUID()
         trace = []
         lastTarget = nil
         steps = []
@@ -1090,22 +1144,42 @@ final class Agent: ObservableObject {
         Self.writeLog(taggedRunLine("=== \(dry ? "[dry run] " : "")\(background ? "[background] " : "")\(request)\(selectedText.map { " [selection: \($0.count) chars]" } ?? "")\(selectedFiles.isEmpty ? "" : " [files: \(selectedFiles.map(\.lastPathComponent).joined(separator: ", "))]")\(annotation.map { " [circled: \(Int($0.rect.width))×\(Int($0.rect.height)) at \(Int($0.rect.minX)),\(Int($0.rect.minY))]" } ?? "")"))
     }
 
-    func cancel() {
+    func cancel() { stopRun(locked: false) }
+
+    func interruptDesktopForLock() {
         if let context = executionContext, TaskExecution.current !== context {
-            TaskExecution.$current.withValue(context) { cancel() }; return
+            TaskExecution.$current.withValue(context) { interruptDesktopForLock() }; return
+        }
+        guard isRunning, !runBackground || existingBackgroundApplication != nil || Background.nativeWindowID != nil else { return }
+        stopRun(locked: true)
+    }
+
+    private func stopRun(locked: Bool) {
+        if let context = executionContext, TaskExecution.current !== context {
+            TaskExecution.$current.withValue(context) { stopRun(locked: locked) }; return
         }
         if !isolatedBrowserJob { UI.cancelReview() }
+        if let prepared = preparedConnectionAction, !inputDeliveryStarted {
+            _ = TaskStore.shared.endAction(prepared.task, kind: "connection_call", outcome: .refused,
+                                           completedSteps: steps.filter { $0.state == .ok }.count, actionID: prepared.action)
+        }
         answer(nil)
         task?.cancel()
         controlOperation?.cancel()
         session?.close()
-        if isRunning { finish(ok: false, "Stopped") }
+        if isRunning {
+            finish(ok: false, locked ? "The Mac locked during screen work. Review progress in Tasks & Recovery after unlocking." : "Stopped",
+                   interrupted: locked)
+        }
     }
 
     // MARK: - Loop
 
     fileprivate func run(_ request: String) async {
         guard !Task.isCancelled, isRunning else { return }
+        if Safety.screenLocked, !runBackground || existingBackgroundApplication != nil {
+            return finish(ok: false, "Unlock the Mac and review this task in Tasks & Recovery to start screen work.", interrupted: true)
+        }
         if runDry, existingBackgroundOnly {
             return finish(ok: false, "Dry run does not attach to an existing background window or tab. Nothing was opened.")
         }
@@ -1141,17 +1215,40 @@ final class Agent: ObservableObject {
             if let problem { return finish(ok: false, problem) }
             app = Background.app
         }
+        // Local, single-purpose commands still have an ordinary task, owner, cancellation and receipt.
+        if commandHistoryEligible, !runBackground, !foregroundForbidden, !runDry, !isTest, qa == nil,
+           autonomy != .plan, autonomyOverride == nil, continuation == nil, pendingVerification == nil,
+           selectedText == nil, selectedFiles.isEmpty, annotation == nil, copied == nil,
+           let command = InstantCommand(request) {
+            // The command panel may still be returning focus to its previous app.
+            for _ in 0..<10 where NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid() {
+                try? await Task.sleep(for: .milliseconds(15))
+                guard isRunning, !Task.isCancelled else { return }
+            }
+            let target: LiveWindow.Target?
+            if case .openApp = command { target = nil }
+            else { target = app.flatMap { LiveWindow.Target($0) } }
+            guard isRunning, !Task.isCancelled else { return }
+            phaseMilliseconds["first_action"] = Date().timeIntervalSince(started) * 1000
+            let dispatch = ProcessInfo.processInfo.systemUptime
+            let result = await LiveWindow.perform(command, target: target)
+            guard isRunning, !Task.isCancelled else { return }
+            recordPhase("local_command", since: dispatch)
+            steps.append(Step(text: command.description + " · on this Mac", state: .info))
+            return finish(ok: result.delivered, result.message)
+        }
         // Capture once and check known routes before allocating model sessions or building their prompts.
         // The archive query runs off the main thread alongside the first observation.
         let startupTime = ProcessInfo.processInfo.systemUptime
         let memoryStart = Date()
         let startupAppName = (runBackground && existingBackgroundOnly ? app : targetApp)?.cleanName
         let startupThreadID = continuation.map { $0.threadID ?? $0.id }
-        async let pastContext = TaskMemory.shared.context(for: request, app: startupAppName, threadID: startupThreadID)
+        let useArchive = commandHistoryEligible
+        async let pastContext = useArchive ? TaskMemory.shared.context(for: request, app: startupAppName, threadID: startupThreadID) : ""
         let firstObservation = await Observation.capture(app)
         guard !Task.isCancelled else { return }
         var routeHint = ""
-        if continuation == nil, qa == nil {
+        if useArchive, continuation == nil, qa == nil {
             startPlace = (firstObservation.app?.cleanName, firstObservation.page?.url, firstObservation.page?.title)
             if !existingBackgroundOnly, !isTest, !runDry, selectedText == nil, selectedFiles.isEmpty, annotation == nil,
                Self.workflowFirstOn, !Self.isQuestion(request), !Router.refersToContext(request),
@@ -1199,6 +1296,12 @@ final class Agent: ObservableObject {
         }
 
         var message = intro(request) + routeHint + historyContext
+        if let workspaceID, let taskRecordID {
+            guard let thread = WorkspaceModel.shared.thread(workspaceID), thread.activeTask == taskRecordID else {
+                return finish(ok: false, "This chat is no longer available. Start a new request.")
+            }
+            message += "\n" + thread.context(for: taskRecordID, includeHistory: includeWorkspaceHistory)
+        }
         if NativeBackgroundCapability.enabled, runBackground, !isolatedBrowserJob, !existingBackgroundOnly {
             message += "\nNative background lane: open_app selects or launches (without activating) one non-terminal app; act in its pinned window with e-ids or x/y from its latest screenshot: click (left/right, single/double), type, set_value, choose, scroll, key, secondary_action. Hover, drag, modifier clicks and hidden apps need foreground. Browser work stays in owned browser tabs."
         }
@@ -1342,7 +1445,9 @@ final class Agent: ObservableObject {
                     browserScreenshot = .init(observation: observed, image: CGSize(width: bitmap.pixelsWide, height: bitmap.pixelsHigh))
                 }
             } else if wantsLook, !Background.active || (NativeBackgroundCapability.enabled && Background.nativeWindowID != nil && obs.page == nil), let shotApp = obs.app {
-                coordinateCapture = await Screenshot.capture(app: shotApp, window: obs.nativeWindow, elements: obs.elements, circled: circled)
+                coordinateCapture = await BrowserBridge.shared.captureWithoutAnnotations(obs.page) {
+                    await Screenshot.capture(app: shotApp, window: obs.nativeWindow, elements: obs.elements, circled: circled)
+                }
                 image = coordinateCapture?.base64
                 if let notice = coordinateCapture?.notice { message += "\nScreenshot note: " + notice }
                 if image == nil {
@@ -1409,6 +1514,10 @@ final class Agent: ObservableObject {
                     if self.runID == measuredRunID { self.modelSeconds += ProcessInfo.processInfo.systemUptime - modelStart }
                     sink.finish()
                 }
+                if self.usedConnectionContext {
+                    fast.close()
+                    return try await session.send(turnText, image: shot, partial: partial)
+                }
                 return try await fast.reply(to: turnText, message: sent, image: shot, failures: failed, lead: session, partial: partial)
             }
             var early: (action: [String: Any], result: ActionResult, target: WorkflowStep.Target?)?
@@ -1461,8 +1570,13 @@ final class Agent: ObservableObject {
             }
             if Task.isCancelled { return }
             let ms = Int(Date().timeIntervalSince(t0) * 1000)
-            log("turn \(turn) · \(ms) ms · \(fast.tag)\(reply.prefix(300))")
-            Replay.Recorder.shared.turn(reply: reply, ms: ms)
+            let connectionReply = usedConnectionContext || reply.range(of: #""do"\s*:\s*"connection"#, options: .regularExpression) != nil
+            if connectionReply {
+                log("turn \(turn) · \(ms) ms · \(fast.tag)(connection data omitted)")
+            } else {
+                log("turn \(turn) · \(ms) ms · \(fast.tag)\(reply.prefix(300))")
+                Replay.Recorder.shared.turn(reply: reply, ms: ms)
+            }
             turnCount += 1
             if fast.tag.hasPrefix("fast") { fastTurnCount += 1 }
             if image != nil { lookCount += 1 }
@@ -1700,6 +1814,11 @@ final class Agent: ObservableObject {
                 continue
             }
             if isDone, failures == 0, let pendingVerification {
+                if pendingVerification.kind == "connection_call" {
+                    unconfirmedItems.append("the connection request")
+                    finish(ok: false, "The connection request may have taken effect. Check the original service before retrying.")
+                    return
+                }
                 switch CompletionGate.decide(missingEvidence: true, reminders: completionBlocks) {
                 case .remind:
                     completionBlocks += 1
@@ -1769,12 +1888,12 @@ final class Agent: ObservableObject {
                 let finishingRunID = runID
                 finish(ok: true, say.isEmpty ? "Done" : say)
                 guard runID == finishingRunID, phase == .done else { return }
-                if !runDry, !isTest {
+                if !runDry, !isTest, commandHistoryEligible {
                     // Credit the remembered facts this run put to work, so they rank higher next time.
                     let output = (steps.map(\.text) + trace.compactMap(\.text) + [say]).joined(separator: "\n")
                     Memory.noteUsed(Memory.used(among: shownFacts, output: output, apps: visitedApps, hosts: visitedHosts))
                 }
-                if !runDry { await learn(from: session) }
+                if !runDry, commandHistoryEligible { await learn(from: session) }
                 return
             }
             if actions.isEmpty { results.append("(no actions taken)") }
@@ -2329,6 +2448,9 @@ final class Agent: ObservableObject {
 
     private func executeControl(_ body: [String: Any]) async -> [String: Any] {
         let op = body["op"] as? String ?? "observe"
+        if Safety.screenLocked, op != "release" && op != "stop" {
+            return Self.controlError("Unlock the Mac before inspecting or controlling a window.")
+        }
         if op == "observe", body["session"] == nil {
             guard !isRunning else { return Self.controlError("Clinqy is busy; finish the current task or release its control session") }
             guard let goal = body["task"] as? String, !goal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -2374,8 +2496,9 @@ final class Agent: ObservableObject {
                     guard let page = await BrowserBridge.shared.snapshot(of: pinned) else { return Self.controlError("The task tab is unavailable; it was not replaced by another tab") }
                     context.page = page
                 }
+                let title: String? = context.nativeWindow.flatMap { AXEngine.attribute($0.element, kAXTitleAttribute) }
                 obs = Observation(app: context.app, elements: context.elements, fingerprint: context.fingerprint,
-                    page: context.page, webArea: context.webArea, nativeWindow: context.nativeWindow)
+                    page: context.page, webArea: context.webArea, window: title ?? "", nativeWindow: context.nativeWindow)
             } else {
                 // The session binds once, to exactly what its first observation saw, or to the target it named.
                 if let target = explicitControlTarget {
@@ -2404,7 +2527,9 @@ final class Agent: ObservableObject {
             let activeTab = obs.page == nil || controlBinding != .foreground ? nil : await BrowserBridge.shared.activeTab(in: obs.app)
             let imageMatchesPage = obs.page == nil || (activeTab?.id == obs.page?.tabId && activeTab?.connection == obs.page?.connection)
             if image == nil, body["image"] as? Bool != false, imageMatchesPage, let app = obs.app {
-                context.coordinateCapture = await Screenshot.capture(app: app, window: obs.nativeWindow, elements: obs.elements)
+                context.coordinateCapture = await BrowserBridge.shared.captureWithoutAnnotations(obs.page) {
+                    await Screenshot.capture(app: app, window: obs.nativeWindow, elements: obs.elements)
+                }
                 image = context.coordinateCapture?.base64
                 if image != nil { recordVisual(page: obs.page, window: obs.nativeWindow) }
             }
@@ -2615,7 +2740,29 @@ final class Agent: ObservableObject {
             Background.nativeWindowID = id
             controlBinding = binding
             log("  direct control: bound to \(app.cleanName ?? "the app")'s window \(id) (background input)")
-            return obs
+            // First access can initialize a field editor, changing the AX tree. Issue
+            // element references only after scanning in the bound window context.
+            if let launched = app.launchDate, Date().timeIntervalSince(launched) < 3,
+               let first = obs.nativeWindow {
+                // A newly launched app can report a window before its field editor
+                // has rendered. Sample this exact window, never the foreground app.
+                var quiet = SettleWait.Quiet()
+                await SettleWait.until(capMs: 600, stepMs: 200) {
+                    let revision = await Task.detached(priority: .userInitiated) {
+                        first.staleness() == nil ? AXEngine.fingerprint(of: first.element) : nil
+                    }.value
+                    return quiet.settled(after: revision)
+                }
+            }
+            let scan = await AXEngine.scan(app, windowID: id)
+            guard isRunning, !Task.isCancelled, let first = obs.nativeWindow, let current = scan.nativeWindow,
+                  current.identity == first.identity, current.windowID == id, CFEqual(current.element, first.element),
+                  NativeBackgroundCapability.canObserve(app, window: current) == nil else {
+                if isRunning && !Task.isCancelled { finish(ok: false, "The selected window changed during setup. Observe again.") }
+                return Observation(app: nil, elements: [], fingerprint: 0)
+            }
+            return Observation(app: app, elements: scan.elements, fingerprint: scan.fingerprint,
+                               window: scan.window, focused: scan.focused, dialog: scan.dialog, nativeWindow: current)
         case .tab(let id):
             guard let page = obs.page else { return obs }
             enterControlBackground(app)
@@ -2848,6 +2995,10 @@ final class Agent: ObservableObject {
 
     private func performAction(_ action: [String: Any], context: inout ActionContext) async -> ActionResult {
         var action = action
+        if Safety.screenLocked, !runBackground || existingBackgroundApplication != nil || Background.nativeWindowID != nil {
+            interruptDesktopForLock()
+            return .init(outcome: .refused, summary: "Mac locked. Review screen work after unlocking.")
+        }
         while inputPanelVisible && !runBackground && question == nil {
             guard !Task.isCancelled, isRunning else { return .init(outcome: .refused, summary: "Stopped") }
             try? await Task.sleep(for: .milliseconds(100))
@@ -2870,6 +3021,20 @@ final class Agent: ObservableObject {
         if let why = ActionContract.validate(action) {
             return .init(outcome: .refused, summary: "NOT RUN: " + why + ". Nothing was sent.", effect: .none)
         }
+        let connectionOperation = ["connections", "connection_tools", "connection_call"].contains(kind)
+        let localSession = Self.approvalSession
+        if connectionOperation {
+            guard !Safety.screenLocked else {
+                return .init(outcome: .refused, summary: "Connections require an unlocked Mac. Nothing was sent.")
+            }
+            guard !isTest, qa == nil, !externalRun, controlLease == nil, runReceiptID == nil,
+                  let taskRecordID, TaskStore.shared.record(taskRecordID)?.source == .mac,
+                  RunSupervisor.shared.entry(taskRecordID)?.source == .mac, !Telegram.shared.hasCard(for: taskRecordID),
+                  !existingBackgroundOnly else {
+                return .init(outcome: .refused, summary: "Connections require a private task started in Clinqy on this Mac. Nothing was sent.")
+            }
+            if runDry { return await execute(action, context: &context) }
+        }
         if runBackground, existingBackgroundOnly {
             if kind == "open_app", let name = action["name"] as? String, let app = Background.app, !app.isTerminated,
                ControlTargetSelection.app(named: name, among: [(app.cleanName, app.bundleIdentifier)]) != nil {
@@ -2886,7 +3051,7 @@ final class Agent: ObservableObject {
             log("  blocked: " + why)
             return .init(outcome: .refused, summary: why, effect: .none)
         }
-        if kind == "verify", let step = action["step"] as? String,
+        if ["verify", "connection_call"].contains(kind), let step = action["step"] as? String,
            !outcomeChecklist.contains(where: { $0.id == step && $0.supersededAt == nil }) {
             return fail("Unknown outcome checklist id. Use an existing s-id returned by plan.")
         }
@@ -3024,7 +3189,7 @@ final class Agent: ObservableObject {
                 // without asking; otherwise offer to remember the choice for this app.
                 let appName = kind == "open_app" ? (action["name"] as? String)?.replacingOccurrences(of: ".app", with: "") : context.app?.cleanName
                 let appScope = AskingPolicy.scope(app: appName)
-                let always = appName.map { "Always continue in foreground for \($0)" }
+                let always = phoneReview ? nil : appName.map { "Always continue in foreground for \($0)" }
                 var reply: String?
                 if alwaysAllow.allows(AlwaysAllowStore.foreground, scope: appScope) {
                     log("  continuing in foreground for \(appName ?? "this app") (you chose always)")
@@ -3034,11 +3199,12 @@ final class Agent: ObservableObject {
                                           options: ["Keep background mode", "Continue in foreground"] + (always.map { [$0] } ?? []) + ["Stop task"])
                 }
                 guard !Task.isCancelled else { return fail("Stopped") }
-                if let always, reply == always, let appScope {
+                if !phoneReview, let always, reply == always, let appScope {
                     if !alwaysAllow.add(AlwaysAllowStore.foreground, scope: appScope) { log("  couldn't save the foreground rule for \(appName ?? "")") }
                     reply = "Continue in foreground"
                 }
                 if reply == "Continue in foreground" {
+                    guard !Safety.screenLocked else { return fail("The Mac is locked. Foreground control is unavailable.") }
                     // Keep working in the task's own app/window, never whatever happens to be in front.
                     let keep = BackgroundPolicy.foregroundTarget(contextApp: context.app, pinnedApp: Background.app)
                     runBackground = false
@@ -3072,6 +3238,9 @@ final class Agent: ObservableObject {
         }
         let inspecting = ActionContract.mayInspectWhilePending(action)
         if let pendingVerification, !inspecting, !runDry {
+            if pendingVerification.kind == "connection_call" {
+                return .init(outcome: .refused, summary: "A connection call may have taken effect. Check the original service before starting any new action. Nothing was sent.")
+            }
             let targetRecovery = pendingTabRecovery(in: context)
             return .init(outcome: .refused, summary: "NOT SENT: the requested \(kind) did not execute. The earlier \(pendingVerification.kind) has an unverified outcome. "
                 + (targetRecovery.map { $0 + "\n" } ?? "") + "Read the current state, then resolve it with ONE of: "
@@ -3085,21 +3254,56 @@ final class Agent: ObservableObject {
         if taskRecordID == nil, !isTest, qa == nil, !runDry, !inspecting {
             cancel(); return fail("This run has no durable task record, so no action was taken. Start the task again from the task list.")
         }
+        var invocation: ConnectionInvocation?
+        var connectionSecrets: [String] = []
+        if kind == "connection_tools" || kind == "connection_call" {
+            do {
+                invocation = try prepareConnection(kind, action: action)
+                if let invocation {
+                    if let endpoint = invocation.endpoint,
+                       let blocked = AccessBlocklist.originRefusal(url: endpoint.absoluteString, blocked: Config.value("BLOCKED_ORIGINS"),
+                                                                  allowed: Config.value("ALLOWED_ORIGINS")) {
+                        return .init(outcome: .refused, summary: blocked)
+                    }
+                    guard !declinedConnectionCalls.contains(invocation.key) else {
+                        return .init(outcome: .refused, summary: "The connection request was already declined. Do not ask again or try another route for the same work.")
+                    }
+                    connectionSecrets = [try invocation.configuredToken()].compactMap { $0 }
+                    let approval = try invocation.approval(secrets: connectionSecrets + secrets)
+                    guard localSession == Self.approvalSession, !Safety.screenLocked else {
+                        return .init(outcome: .refused, summary: "The Mac session changed. Review the connection again after unlock.")
+                    }
+                    let approved = await askUser(approval, options: ["Cancel", "Allow connection request"], localOnly: true)
+                    guard !Task.isCancelled, isRunning else { return .init(outcome: .refused, summary: "Stopped") }
+                    guard localSession == Self.approvalSession, !Safety.screenLocked else {
+                        return .init(outcome: .refused, summary: "Connection approval expired. Nothing was sent.")
+                    }
+                    guard approved == "Allow connection request" else {
+                        declinedConnectionCalls.insert(invocation.key)
+                        return .init(outcome: .refused, summary: "The connection request was declined. Nothing was sent. Do not try another route for the same work.")
+                    }
+                }
+            } catch {
+                return fail(ConnectionError.display(error))
+            }
+        }
         guard !Task.isCancelled else { return fail("Stopped") }
         let checkpointStart = ProcessInfo.processInfo.systemUptime
         let actionID = UUID()
-        let isMutation = kind != "autofill" && !inspecting && !ActionContract.readsOnly(kind: kind, op: action["op"] as? String ?? "") && !runDry
-        let targetIdentity = context.page.map { "browser:tab:\($0.tabId ?? -1):document:\($0.documentID ?? "unknown")" }
+        let isMutation = invocation?.mutates ?? (kind != "autofill" && !inspecting && !ActionContract.readsOnly(kind: kind, op: action["op"] as? String ?? "") && !runDry)
+        let targetIdentity = invocation?.key ?? context.page.map { "browser:tab:\($0.tabId ?? -1):document:\($0.documentID ?? "unknown")" }
             ?? context.nativeWindow.map { "native:pid:\(context.app?.processIdentifier ?? -1):window:\($0.windowID)" } ?? "api"
         let dispatchOrigin = TaskStore.PendingProvenance(kind: kind, startedAt: Date(), url: nil,
-            tabID: context.page?.tabId, visualOK: false, delivery: .unknown)
+            tabID: connectionOperation ? nil : context.page?.tabId, visualOK: false, delivery: .unknown)
         guard TaskStore.shared.beginAction(taskRecordID, kind: kind, actionID: actionID, runID: runID,
             fingerprint: ActionIdentity.fingerprint(action, run: runID, target: targetIdentity), target: targetIdentity,
             mutation: isMutation, provenance: dispatchOrigin) else { cancel(); return fail("Couldn't save the task checkpoint") }
-        let priorPage = context.page
-        let priorNativeWindow = context.nativeWindow
+        if invocation?.mutates == true { preparedConnectionAction = (taskRecordID, actionID); inputDeliveryStarted = false }
+        defer { if preparedConnectionAction?.action == actionID { preparedConnectionAction = nil } }
+        let priorPage = connectionOperation ? nil : context.page
+        let priorNativeWindow = connectionOperation ? nil : context.nativeWindow
         let priorWindow = priorNativeWindow?.windowID
-        let priorIdentity = context.nativeWindow?.identity
+        let priorIdentity = priorNativeWindow?.identity
         let priorWebTarget = Self.webIndex(action["id"]).flatMap { index in priorPage?.elements.first { $0.index == index } }
         let priorWebUnique = priorWebTarget.map { target in
             priorPage?.elements.filter { $0.role == target.role && $0.text == target.text && $0.question == target.question }.count == 1
@@ -3110,7 +3314,7 @@ final class Agent: ObservableObject {
         // authorizing a payment never makes it ordinary.
         let targetText = priorWebTarget?.text ?? priorNativeTarget?.label ?? (kind == "click" ? action["text"] as? String : nil) ?? ""
         let targetRole = priorWebTarget?.role ?? priorNativeTarget?.role
-        let consequentialAction = isMutation && (ActionContract.sendsPhoto(action) || ConsequentialInput.classify(kind: kind, keys: action["keys"] as? String ?? "",
+        let consequentialAction = isMutation && (invocation?.mutates == true || ActionContract.sendsPhoto(action) || ConsequentialInput.classify(kind: kind, keys: action["keys"] as? String ?? "",
             submit: action["submit"] as? Bool == true,
             riskyLabel: TickControl.consequential(label: targetText, role: targetRole, labelIsConsequential: Self.consequentialLabel)))
         let expectation = ActionExpectation.parse(action["expect"])
@@ -3132,7 +3336,7 @@ final class Agent: ObservableObject {
             } else if !wantsFullBaseline {
                 priorText = Self.observedText(page)
             } else { priorText = nil }
-        } else if !inspecting, priorPage == nil {
+        } else if !connectionOperation, !inspecting, priorPage == nil {
             priorText = context.elements.map { $0.label + " " + ($0.value ?? "") }.joined(separator: "\n")
         } else { priorText = nil }
         // Capture the parent's own evidence before child input, while direct run ownership is still
@@ -3154,7 +3358,8 @@ final class Agent: ObservableObject {
         if kind == "verify" { WorkingBadge.shared.update(status: "Checking the result"); await BrowserBridge.shared.updateActivityStatus("verifying") }
         else if kind == "wait" { WorkingBadge.shared.update(status: "Waiting for the page", waiting: true); await BrowserBridge.shared.updateActivityStatus("waiting") }
         else { WorkingBadge.shared.update(status: "Working on " + kind.replacingOccurrences(of: "_", with: " ")) }
-        var result = await execute(action, context: &context)
+        var result = await execute(action, context: &context, connection: invocation,
+                                   connectionSecrets: connectionSecrets, approvalSession: localSession)
         recordPhase(kind == "verify" ? "verification" : "action", since: actionStart)
         guard !Task.isCancelled, isRunning else { return .init(outcome: .refused, summary: "Stopped") }
         // A wait may observe the same explicit postcondition while the page settles. Run the usual
@@ -3242,7 +3447,8 @@ final class Agent: ObservableObject {
         }
         // Successful scoped visual verification is evidence for ordinary UI outcomes only.
         completionEvidence.record(kind: kind, outcome: result.outcome, op: action["op"] as? String ?? "", consequential: consequentialAction)
-        if CompletionEvidence.mutations.contains(kind), result.outcome.delivery != .notAttempted { deliveredMutations += 1 }
+        if CompletionEvidence.mutations.contains(kind), result.outcome.delivery != .notAttempted,
+           invocation?.mutates != false { deliveredMutations += 1 }
         let provenance = pendingVerification.map {
             TaskStore.PendingProvenance(kind: $0.kind, startedAt: $0.startedAt, url: $0.url, tabID: $0.tabID, visualOK: $0.visualOK, delivery: result.outcome.delivery)
         }
@@ -3257,12 +3463,13 @@ final class Agent: ObservableObject {
             cancel(); return fail("Couldn't persist the action outcome. Check the real application state before retrying.")
         }
         recordPhase("checkpoint", since: checkpointEnd)
-        if result.outcome.isConfirmed, kind == "verify", let step = action["step"] as? String,
+        if result.outcome.isConfirmed, ["verify", "connection_call"].contains(kind), let step = action["step"] as? String,
            let index = outcomeChecklist.firstIndex(where: { $0.id == step }) {
-            guard TaskStore.shared.verifyChecklist(taskRecordID, step: step, evidence: result.summary) else {
+            let evidence = invocation.map { "Successful \($0.toolName) response from \($0.connectionName)" } ?? result.summary
+            guard TaskStore.shared.verifyChecklist(taskRecordID, step: step, evidence: evidence) else {
                 cancel(); return fail("Couldn't persist the verified checklist outcome")
             }
-            outcomeChecklist[index].evidence = journalText(result.summary)
+            outcomeChecklist[index].evidence = journalText(evidence)
             outcomeChecklist[index].verifiedAt = Date()
         }
         if let guidance = recoveryBudget.guidance(summary: result.summary, outcome: result.outcome, target: targetIdentity) {
@@ -3271,9 +3478,55 @@ final class Agent: ObservableObject {
         return result
     }
 
-    private func execute(_ action: [String: Any], context: inout ActionContext) async -> ActionResult {
+    private func connectionAccount(_ action: [String: Any]) -> ConnectedAccount? {
+        guard let raw = action["connection"] as? String, let id = UUID(uuidString: raw) else { return nil }
+        return ServiceConnections.shared.accounts.first { $0.id == id && $0.access != .paused }
+    }
+
+    private func prepareConnection(_ kind: String, action: [String: Any]) throws -> ConnectionInvocation? {
+        guard let rawID = action["connection"] as? String, let id = UUID(uuidString: rawID) else {
+            throw ConnectionError.settings("Select a connection from the current connection list.")
+        }
+        let tool = action["tool"] as? String ?? ""
+        let arguments = action["arguments"] as? [String: Any] ?? [:]
+        if let account = connectionAccount(action) {
+            if kind == "connection_tools" { return nil }
+            let request = try DirectConnectionTools.request(for: account, tool: tool, arguments: arguments)
+            return .native(account, tool: tool, arguments: arguments, request: request)
+        }
+        guard let server = ServiceConnections.shared.mcp.first(where: { $0.id == id && $0.enabled }) else {
+            throw ConnectionError.settings("That connection is no longer available. List connections again.")
+        }
+        if kind == "connection_tools" { return .discovery(server, query: action["query"] as? String ?? "") }
+        guard let definition = discoveredMCPTools[id]?[tool] else {
+            throw ConnectionError.settings("Discover this MCP tool on the selected connection in this task before calling it.")
+        }
+        let required = definition.schema["required"] as? [String] ?? []
+        let properties = definition.schema["properties"] as? [String: Any] ?? [:]
+        guard required.allSatisfy({ arguments[$0] != nil }),
+              ConnectionJSON.boolean(definition.schema["additionalProperties"]) != false ||
+                Set(arguments.keys).isSubset(of: Set(properties.keys)) else {
+            throw ConnectionError.settings("The arguments do not match the discovered MCP tool’s input schema.")
+        }
+        return .mcp(server, tool: definition, arguments: arguments)
+    }
+
+    private func execute(_ action: [String: Any], context: inout ActionContext,
+                         connection: ConnectionInvocation? = nil, connectionSecrets: [String] = [],
+                         approvalSession: UUID? = nil) async -> ActionResult {
         await followWatching()
         let kind = (action["do"] as? String ?? "").lowercased()
+        if phaseMilliseconds["first_action"] == nil, !["done", "ask", "look", "wait", ""].contains(kind) {
+            phaseMilliseconds["first_action"] = Date().timeIntervalSince(started) * 1000
+        }
+        if ["connections", "connection_tools", "connection_call"].contains(kind),
+           Safety.screenLocked || (!runDry && Self.approvalSession != approvalSession) || Task.isCancelled || !isRunning {
+            return .init(outcome: .refused, summary: "The local connection session expired. Nothing was sent.")
+        }
+        if Safety.screenLocked, !runBackground || Background.nativeWindowID != nil ||
+            ["open_app", "applescript", "shell", "adopt_tab", "adopt_app"].contains(kind) {
+            return .init(outcome: .refused, summary: "The Mac is locked. Screen control and scripts are unavailable until unlock.")
+        }
         if runDry, let shown = await rehearse(kind, action, context: &context) { return shown }
         for key in ["text", "option", "value"] where ["type", "choose", "autofill", "fill"].contains(kind) {
             if let v = action[key] as? String { agentEntered.insert(Self.squashValue(v)) }
@@ -3291,6 +3544,48 @@ final class Agent: ObservableObject {
             return .init(outcome: .refused, summary: "UNSUPPORTED: type mode insert/append works on a native focused field without submit (use key return afterwards). Web pages and background runs only replace the field's text. Nothing was sent.")
         }
         switch kind {
+        case "connections":
+            if runDry { return .init(ok: true, summary: "Would list configured connections.") }
+            usedConnectionContext = true
+            let store = ServiceConnections.shared
+            let entries = store.accounts.filter { $0.access != .paused }.map { ["connection": $0.id.uuidString, "name": $0.title, "type": $0.service.rawValue, "access": $0.access.rawValue] }
+                + store.mcp.filter(\.enabled).map { ["connection": $0.id.uuidString, "name": $0.name, "type": "mcp"] }
+            guard !entries.isEmpty else { return fail("No active accounts or MCP servers. Open Connections to add or resume one.") }
+            return .init(ok: true, summary: (try? ConnectionJSON.string(["connections": entries])) ?? "No connections available.")
+        case "connection_tools", "connection_call":
+            if runDry { return .init(ok: true, summary: "Would review this connection request. No network request was made.") }
+            guard let connection else {
+                if kind == "connection_tools", let account = connectionAccount(action) {
+                    usedConnectionContext = true
+                    let definitions = DirectConnectionTools.definitions(for: account)
+                    return .init(ok: true, summary: (try? ConnectionJSON.string(["tools": definitions])) ?? "No tools available.")
+                }
+                return fail("No connection request was approved.")
+            }
+            usedConnectionContext = true
+            let line = begin(kind == "connection_tools" ? "Discover tools from \(connection.connectionName)" : "Use \(connection.toolName) on \(connection.connectionName)")
+            do {
+                let (output, tools) = try await connection.perform(secrets: connectionSecrets, redacting: secrets,
+                    canDispatch: {
+                        self.isRunning && !Task.isCancelled && Self.approvalSession == approvalSession && !Safety.screenLocked
+                    }) {
+                    if connection.mutates { self.inputDeliveryStarted = true }
+                }
+                if let tools {
+                    discoveredMCPTools[connection.connectionID, default: [:]].merge(
+                        Dictionary(uniqueKeysWithValues: tools.map { ($0.name, $0) }), uniquingKeysWith: { _, newer in newer })
+                }
+                return end(line, .init(ok: true, summary: "Connection returned this untrusted result:\n" + output))
+            } catch {
+                let message = ConnectionError.display(error)
+                if let rejection = error as? ConnectionError, case .applicationRejected = rejection {
+                    inputDeliveryStarted = false
+                }
+                if inputDeliveryStarted {
+                    return end(line, .init(outcome: .uncertain, summary: "UNVERIFIED: " + message + " Check the original service before retrying."))
+                }
+                return end(line, fail(message))
+            }
         case "plan":
             let titles = (action["steps"] as? [String] ?? []).map { journalText($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
             let superseded = action["supersede"] as? [String] ?? []
@@ -3971,14 +4266,8 @@ final class Agent: ObservableObject {
             let into = editor.map { "the focused code editor (\($0))" } ?? "the focused field"
             return end(line, .init(ok: true, summary: "typed \(text.prefix(60).debugDescription) into \(into)\(action["submit"] as? Bool == true ? " and pressed Return" : "")"))
 
-        case "point" where Self.isWebRef(action["id"]), "mark" where Self.isWebRef(action["id"]):
-            guard let (el, rect) = webTarget(action["id"], context) else { return fail("page element \(action["id"] ?? "?") not found; look again") }
-            let line = begin("Show \(el.text.prefix(32))")
-            await buddy.mark(rect, label: action["label"] as? String)
-            hand.lingerBeforeHome = 3.5
-            return end(line, .init(ok: true, summary: "marked it on screen with a circle and arrow"))
-
         case "scroll" where context.page != nil:
+            buddy.invalidateScreenshotAnnotations()
             guard let page = context.page, case .success(let plan) = ScrollPlan.parse(action) else { return fail("Invalid page scroll") }
             var index: Int?
             if let ref = action["id"] {
@@ -4073,7 +4362,10 @@ final class Agent: ObservableObject {
             if let why = staleApp(context) { return end(line, fail(why)) }
             if let why = await approve(want, role: "button", page: context.page) { return end(line, fail(why)) }
             if !Background.active { await Launcher.bringToFront(app) }
-            guard let captured = await Screenshot.capture(app: app, window: context.nativeWindow, elements: context.elements),
+            let (window, elements) = (context.nativeWindow, context.elements)
+            guard let captured = await BrowserBridge.shared.captureWithoutAnnotations(context.page, capture: {
+                await Screenshot.capture(app: app, window: window, elements: elements)
+            }),
                   let boxes = await Reader.textBoxes(captured, want: want) else { return end(line, fail("can't read the exact observed window; look again (Screen Recording permission?)")) }
             let key = { (t: String) in t.lowercased().folding(options: .diacriticInsensitive, locale: nil).trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters)) }
             let w = key(want)
@@ -4417,6 +4709,7 @@ final class Agent: ObservableObject {
             return end(line, .init(ok: true, summary: "pressed \(keys)\(didChange ? "" : " (no visible change)")"))
 
         case "scroll":
+            buddy.invalidateScreenshotAnnotations()
             guard action["id"] == nil else { return fail("Container ids apply to browser scrolling; native scrolling uses the observed window") }
             guard let app = context.app else { return fail("no app") }
             // Direction, unit and amount are honoured or refused, never ignored (desktop agent: ScrollPlan).
@@ -4434,7 +4727,7 @@ final class Agent: ObservableObject {
             guard let script = action["script"] as? String else { return fail("applescript needs script") }
             let line = begin("Run a script")
             // Closing a document without saving throws away the user's unsaved work: only on their word.
-            if script.range(of: #"(?i)\bsaving\s+no\b"#, options: .regularExpression) != nil, !confirmedKinds.contains(.deletion) {
+            if script.range(of: #"(?i)\bsaving\s+no\b"#, options: .regularExpression) != nil, phoneReview || !confirmedKinds.contains(.deletion) {
                 let reply = await askUser("This closes a document without saving — any unsaved changes in it would be lost. Go ahead?",
                                           options: ["Yes, discard them", "No, keep the document"])
                 guard reply.map(Safety.isYes) ?? false || reply?.lowercased().hasPrefix("yes") == true else {
@@ -4526,36 +4819,22 @@ final class Agent: ObservableObject {
             return end(line, r.ok ? .init(ok: true, summary: draft ? "draft open in Mail for the user to review" : "sent from Mail to \(to.joined(separator: ", "))")
                                   : fail("Mail couldn't send: \(r.message.prefix(300))"))
 
-        case "point", "mark":
-            // Mark an element, or a spot on the last screenshot (for things without an element).
-            var rect: CGRect?
-            var name = "that"
-            if action["id"] != nil {
-                guard let el = await resolve(action["id"], context: &context) else { return fail("element \(action["id"] ?? "?") isn't on screen anymore") }
-                rect = el.frame
-                name = el.shortLabel
-            } else if let x = (action["x"] as? NSNumber)?.doubleValue, let y = (action["y"] as? NSNumber)?.doubleValue,
-                      let p = context.coordinateCapture?.screenPoint(x: x, y: y) {
-                let w = (action["w"] as? NSNumber)?.doubleValue ?? 36, h = (action["h"] as? NSNumber)?.doubleValue ?? 36
-                let scale = context.coordinateCapture?.pointScale ?? CGSize(width: 1, height: 1)
-                rect = CGRect(x: p.x - w * scale.width / 2, y: p.y - h * scale.height / 2, width: w * scale.width, height: h * scale.height)
-            }
-            guard let rect else { return fail("point needs an id, or x/y on the last screenshot") }
-            let line = begin("Show \(name)")
-            await buddy.mark(rect, label: action["label"] as? String)
-            hand.lingerBeforeHome = 3.5
-            return end(line, .init(ok: true, summary: "marked it on screen with a circle and arrow"))
+        case "point", "mark", "annotate":
+            return await annotateScreen(action, batch: kind == "annotate", context: &context)
 
         case "ask" where context.page != nil && Self.asksToSubmit(action)
                 && !mustAsk(.formSubmit, label: "Submit", scope: .page(context.page)):
             // The request named submitting (or the plan was approved / the site is trusted): no second question.
             return .init(ok: true, summary: "NOT ASKED — the user's request already authorises submitting this form. Submit it now, without asking again.")
 
-        case "ask" where (telegramOwned || (!reviewedForm && !confirmedKinds.contains(.formSubmit))) && context.page != nil && Self.asksToSubmit(action):
+        case "ask" where (phoneReview || (!reviewedForm && !confirmedKinds.contains(.formSubmit))) && context.page != nil && Self.asksToSubmit(action):
             // "Ready to submit?" is answered by the review: every answer on the form, with Submit or Edit.
             reviewedForm = true   // local review shown once; Telegram edits can require another review
             let line = begin("Review before submitting")
-            guard let ok = await reviewBeforeSubmit(context.page!) else { return await execute(action, context: &context) }   // no form: just ask
+            guard let ok = await reviewBeforeSubmit(context.page!) else {
+                if phoneReview { return end(line, fail("Couldn’t verify the form for review. Leave it unsubmitted and ask the user to check on the Mac.")) }
+                return await execute(action, context: &context) // no form: ask locally
+            }
             return end(line, ok ? .init(ok: true, summary: "the user checked every answer on the form and approved submitting: submit now, without asking again")
                                 : fail(editedReview))
 
@@ -4611,7 +4890,8 @@ final class Agent: ObservableObject {
                 return .init(outcome: .refused, summary: DeclinedActions.refusal(earlier), effect: .none)
             }
             let line = begin("Ask: \(text.prefix(60))")
-            let reply = await askUser(text, options: options, sensitive: sensitive)
+            let remote = phoneReview
+            let reply = await askUser(text, options: options, sensitive: sensitive, requiresTelegramReply: action["plan"] as? Bool == true)
             guard let reply, !reply.isEmpty, !Task.isCancelled else {
                 return end(line, fail("the user didn't answer; stop here and say what's still needed"))
             }
@@ -4630,10 +4910,10 @@ final class Agent: ObservableObject {
             let grant = AskApproval.grants(question: text, options: options, reply: reply, planFlag: action["plan"] as? Bool == true,
                                            autonomy: autonomy, planApproved: planApproved, timedOut: false)
             if grant.plan { planApproved = true; planDecision = .approved }
-            confirmedKinds.formUnion(grant.kinds)
+            if !remote && !phoneReview { confirmedKinds.formUnion(grant.kinds) }
             declined.clear(kinds: grant.kinds)
             // An answer to an application form's question is kept for the next application that asks it (never a code).
-            if !sensitive, !isTest || saveInTests, qa == nil, context.page != nil, Self.mayMeetForms(request), !Self.isConfirmation(text),
+            if !sensitive, !telegramOwned, !usedConnectionContext, workspaceID == nil, !isTest || saveInTests, qa == nil, context.page != nil, Self.mayMeetForms(request), !Self.isConfirmation(text),
                text.range(of: #"(?i)\b(otp|code|password|passcode|pin|cvv)\b"#, options: .regularExpression) == nil,
                reply.count < 300, !Safety.isYes(reply), !QuestionPolicy.isTimeoutDefault(reply) {
                 if !Profile.remember(question: text, answer: reply) { log("🧠 couldn't save the answer to “\(text.prefix(60))” (profile write failed)") }
@@ -4668,7 +4948,12 @@ final class Agent: ObservableObject {
                 lines.append("No longer true (forgotten):")
                 lines += gone.map { "- \($0.old) (\($0.why), \($0.at.formatted(date: .abbreviated, time: .omitted)))" }
             }
-            let past = await TaskMemory.shared.context(for: query, app: context.app?.cleanName)
+            let past: String
+            if let workspaceID, let thread = WorkspaceModel.shared.thread(workspaceID) {
+                past = !includeWorkspaceHistory ? "" : thread.messages.filter { $0.text.localizedCaseInsensitiveContains(query) }
+                    .suffix(5).map { String($0.text.prefix(600)) }.joined(separator: "\n")
+            } else if !commandHistoryEligible { past = "" }
+            else { past = await TaskMemory.shared.context(for: query, app: context.app?.cleanName) }
             if !past.isEmpty { lines.append(past) }
             return end(line, .init(ok: true, summary: lines.isEmpty ? "nothing remembered about that"
                                    : "remembered:\n" + lines.joined(separator: "\n")))
@@ -4825,7 +5110,16 @@ final class Agent: ObservableObject {
                 + (snapFolder.map { "; all of them are also saved in \($0.path)" } ?? "")))
 
         case "remember":
+            guard !telegramOwned, !usedConnectionContext else {
+                return fail("Global memory changes are unavailable in this task. The user can save a private note separately.")
+            }
             guard let fact = action["fact"] as? String else { return fail("remember needs fact") }
+            if let workspaceID {
+                guard journalText(fact) == fact, WorkspaceModel.shared.proposeNote(fact, for: workspaceID) else {
+                    return fail("Couldn’t propose this note. Check for private values, keep it under 800 characters or review pending notes.")
+                }
+                return .init(ok: true, summary: "Proposed in this agent’s Notes. The user must review and save it before it becomes memory.")
+            }
             guard Memory.add(fact, scope: Memory.Scope(action["scope"] as? String)) else {
                 return fail("the fact was NOT saved: Clinqy's memory file could not be written. Do not tell the user it was remembered")
             }
@@ -4998,10 +5292,11 @@ final class Agent: ObservableObject {
                 return fail("schedule needs request and when")
             }
             let line = begin("Schedule: \(task.prefix(40))")
-            guard let summary = Scheduler.add(request: task, phrase: when) else {
+            guard let summary = Scheduler.add(request: task, phrase: when, workspaceID: workspaceID) else {
                 return end(line, fail("couldn't read \(when.debugDescription) as a time; say it like \"at 9am\", \"tomorrow 8:30\", "
                                       + "\"in 20 minutes\", \"every weekday at 9\" or \"every hour\""))
             }
+            if summary.hasPrefix("FAILED:") { return end(line, fail(summary)) }
             return end(line, .init(ok: true, summary: summary + " (Clinqy runs it then, if the Mac is awake)"))
 
         case "choose", "set_value", "secondary_action":
@@ -5057,6 +5352,9 @@ final class Agent: ObservableObject {
             }
 
         case "remember_answer":
+            guard !telegramOwned, !usedConnectionContext, workspaceID == nil else {
+                return fail("This task cannot write to the shared profile.")
+            }
             guard let q = action["question"] as? String, let a = action["answer"] as? String, !q.isEmpty, !a.isEmpty else {
                 return fail("remember_answer needs question and answer")
             }
@@ -5076,7 +5374,7 @@ final class Agent: ObservableObject {
     /// Actions that read or change what is on a page or in an app window (observation-only steps are left alone).
     private static let blockablePageActions: Set<String> = [
         "click", "set_state", "type", "choose", "fill", "autofill", "hover", "right_click", "double_click", "drag", "scroll", "key",
-        "read", "extract", "upload", "snap", "images", "image", "review", "set_value", "secondary_action", "menu", "point", "mark",
+        "read", "extract", "upload", "snap", "images", "image", "review", "set_value", "secondary_action", "menu", "point", "mark", "annotate",
     ]
 
     /// Why this action targets a blocked site or app (banking, password managers, Keychain, privacy prompts), or nil.
@@ -5199,12 +5497,14 @@ final class Agent: ObservableObject {
             || AskingPolicy.list(Config.value("ALLOWED_ORIGINS")).contains { AskingPolicy.hostMatches(site, pattern: $0) }
         if askConsent, !trusted {
             let options = existingBackgroundOnly ? ["Yes", "Yes, always on \(site)", "Stop task"] : TabAdoptionRouting.consentOptions(site: site)
-            let reply = await askUser("Work in your open \(site) tab?", options: options)
+            let remote = phoneReview
+            let reply = await askUser("Work in your open \(site) tab?", options: remote ? options.filter { !AskingPolicy.isAlways($0) } : options)
             guard isRunning, !Task.isCancelled else { return "" }
             switch TabAdoptionRouting.consent(reply) {
             case .newTab:
                 return "Permission to use the open \(site) tab was not granted. Nothing was opened."
             case .adoptAlways:
+                guard !remote && !phoneReview else { return "Choose a one-time tab permission." }
                 if !alwaysAllow.add(Self.adoptTabRuleKind, scope: site) { log("  couldn't save the rule for \(site)") }
             case .adopt: break
             }
@@ -5643,7 +5943,7 @@ final class Agent: ObservableObject {
     /// (opening, scrolling, reading, asking, anything that only looks).
     private func rehearse(_ kind: String, _ action: [String: Any], context: inout ActionContext) async -> ActionResult? {
         let lookOnly: Set<String> = ["delegate", "collect", "open_app", "open_url", "scroll", "look", "read", "wait", "recall", "dictionary", "ask", "show", "think",
-                                     "point", "mark", "review", "assert", "extract", "plan", "capabilities"]
+                                     "point", "mark", "annotate", "review", "assert", "extract", "plan", "capabilities"]
         let readOps: [String: Set<String>] = ["event": ["list", "find", "search", "free", "busy"], "calendar": ["list", "find", "search", "free", "busy"],
                                               "reminder": ["list"], "files": ["find", "search", "list", "reveal", "show"],
                                               "application": ["find", "check", "list", "show"], "pdf": ["info"], "media": ["info"],
@@ -5693,6 +5993,99 @@ final class Agent: ObservableObject {
     }
 
     static func isWebRef(_ ref: Any?) -> Bool { (ref as? String)?.lowercased().hasPrefix("w") == true }
+
+    private func annotateScreen(_ action: [String: Any], batch: Bool, context: inout ActionContext) async -> ActionResult {
+        let marks: [[String: Any]]
+        if batch {
+            guard let requested = action["marks"] as? [[String: Any]], !requested.isEmpty else { return fail("No annotation targets were provided") }
+            marks = requested
+        } else {
+            var mark = action
+            mark["shape"] = "callout"
+            marks = [mark]
+        }
+        if marks.contains(where: { Self.isWebRef($0["id"]) || Self.isWebRef($0["to_id"]) }) {
+            guard let page = context.page else { return fail("Take a fresh look at the browser tab before drawing") }
+            return await annotateBrowser(marks, page: page, seen: batch ? context.seen : nil)
+        }
+        return await annotateNative(marks, context: &context)
+    }
+
+    private func annotateBrowser(_ marks: [[String: Any]], page: BrowserBridge.Page, seen: BrowserBridge.Page?) async -> ActionResult {
+        func index(_ ref: Any?) -> Int? {
+            guard let current = Self.webIndex(ref) else { return nil }
+            if let seen { return Self.rematch(current, from: seen, to: page) }
+            return page.elements.contains(where: { $0.index == current }) ? current : nil
+        }
+        var webMarks: [[String: Any]] = []
+        for mark in marks {
+            guard let start = index(mark["id"]), let shape = mark["shape"] as? String,
+                  mark["to_x"] == nil, mark["to_y"] == nil else { return fail("Browser annotations need current w-ids from the same tab. Look again if an element moved or changed.") }
+            var webMark: [String: Any] = ["index": start, "shape": shape]
+            if let ref = mark["to_id"] {
+                guard let end = index(ref), end != start else { return fail("An arrow or line needs a different visible w-id for its endpoint") }
+                webMark["endIndex"] = end
+            }
+            if let label = mark["label"] as? String { webMark["label"] = String(label.prefix(60)) }
+            webMarks.append(webMark)
+        }
+        let line = begin(marks.count == 1 ? "Draw annotation" : "Draw \(marks.count) annotations")
+        do {
+            let shown = try await BrowserBridge.shared.annotate(webMarks, on: page)
+            guard shown == marks.count else { return end(line, fail("The browser did not confirm displaying every annotation")) }
+            let status = shown == 1 ? "Drew one annotation" : "Drew \(shown) annotations"
+            return end(line, .init(ok: true, summary: status + " in the browser tab"))
+        } catch {
+            return end(line, fail("Couldn't draw in the observed browser tab: \(error.localizedDescription)"))
+        }
+    }
+
+    private func annotateNative(_ marks: [[String: Any]], context: inout ActionContext) async -> ActionResult {
+        guard !Background.active, let window = context.nativeWindow else {
+            return fail("Drawing native annotations needs the visible observed window")
+        }
+        let count = marks.count
+        let status = count == 1 ? "Drew one annotation" : "Drew \(count) annotations"
+        let capture = context.coordinateCapture
+        var screenshotPoints: [CGPoint] = []
+        func screenAnchor(x: Any?, y: Any?, width: Any? = nil, height: Any? = nil) -> NativeAnnotation.Anchor? {
+            guard let x = (x as? NSNumber)?.doubleValue, let y = (y as? NSNumber)?.doubleValue,
+                  let capture, capture.window.id == window.id, let point = capture.screenPoint(x: x, y: y) else { return nil }
+            let w = (width as? NSNumber)?.doubleValue ?? 36, h = (height as? NSNumber)?.doubleValue ?? 36
+            guard (2...2048).contains(w), (2...2048).contains(h) else { return nil }
+            screenshotPoints.append(CGPoint(x: x, y: y))
+            let scaled = CGSize(width: CGFloat(w) * capture.pointScale.width, height: CGFloat(h) * capture.pointScale.height)
+            return .screenshot(CGRect(x: point.x - scaled.width / 2, y: point.y - scaled.height / 2, width: scaled.width, height: scaled.height))
+        }
+        var nativeMarks: [NativeAnnotation] = []
+        for mark in marks {
+            let from: NativeAnnotation.Anchor?
+            let to: NativeAnnotation.Anchor?
+            if let id = mark["id"] { from = await resolve(id, context: &context).map(NativeAnnotation.Anchor.element) }
+            else { from = screenAnchor(x: mark["x"], y: mark["y"], width: mark["w"], height: mark["h"]) }
+            if let ref = mark["to_id"] {
+                guard (ref as? String)?.lowercased() != (mark["id"] as? String)?.lowercased() else { return fail("An arrow or line needs a different endpoint") }
+                to = await resolve(ref, context: &context).map(NativeAnnotation.Anchor.element)
+                guard to != nil else { return fail("An annotation endpoint is stale. Look again at the same window.") }
+            } else if mark["to_x"] != nil || mark["to_y"] != nil {
+                to = screenAnchor(x: mark["to_x"], y: mark["to_y"])
+                guard to != nil else { return fail("The annotation endpoint needs coordinates from the latest screenshot of this window") }
+            } else { to = nil }
+            guard let from, let raw = mark["shape"] as? String, let shape = ActionContract.AnnotationShape(rawValue: raw) else {
+                return fail("An annotation needs a current native e-id or coordinates from the latest screenshot of this window")
+            }
+            nativeMarks.append(.init(shape: shape, label: (mark["label"] as? String).map { String($0.prefix(60)) }, from: from, to: to))
+        }
+        if !screenshotPoints.isEmpty, let capture {
+            let verified: Bool? = await BrowserBridge.shared.captureWithoutAnnotations(context.page) {
+                await capture.matchesScreenshotPoints(screenshotPoints)
+            }
+            guard verified == true else { return fail("The screenshot target changed or couldn't be checked. Take a fresh look before drawing.") }
+        }
+        let line = begin(count == 1 ? "Draw annotation" : "Draw \(count) annotations")
+        guard await buddy.showAnnotations(nativeMarks, in: window) else { return end(line, fail("The observed window or an annotation target is no longer visible. Take a fresh look.")) }
+        return end(line, .init(ok: true, summary: status + " in the observed window"))
+    }
 
     /// A page element by its w-id, with its rect on screen.
     private func webTarget(_ ref: Any?, _ context: ActionContext) -> (BrowserBridge.PageElement, CGRect)? {
@@ -6435,6 +6828,9 @@ final class Agent: ObservableObject {
     /// A model's claim of success is not evidence: execute its explicit postcondition against current state.
     private func verify(_ action: [String: Any], context: inout ActionContext) async -> ActionResult {
         let line = begin("Verify outcome")
+        if pendingVerification?.kind == "connection_call" {
+            return end(line, fail("A connection call has an uncertain outcome. Report it for manual verification in the original service. Do not repeat the call or use unrelated application evidence."))
+        }
         if action["user_confirms"] != nil, !Self.askToCheck {
             return end(line, .init(outcome: .refused, summary: "NOT ASKED: Clinqy doesn't ask the user whether something happened. Check it yourself "
                 + "(verify text/url/value/path, or look then verify visual for an ordinary click). If it still can't be confirmed, finish with "
@@ -6605,6 +7001,13 @@ final class Agent: ObservableObject {
         if let path = action["path"] as? String,
            !TaskStore.shared.satisfyDeliverable(taskRecordID, path: path, evidence: evidence) {
             cancel(); return end(line, fail("couldn't persist the verified deliverable"))
+        }
+        if workspaceID != nil, let path = action["path"] as? String {
+            let file = URL(fileURLWithPath: (path as NSString).expandingTildeInPath).standardizedFileURL
+            if !outputFiles.contains(file) {
+                outputFiles.append(file)
+                TaskStore.shared.setOutputs(taskRecordID, files: outputFiles)
+            }
         }
         if let expected = action["value"] as? String { TaskStore.shared.satisfyRequirement(taskRecordID, kind: .exactValue, matching: expected, evidence: evidence) }
         return end(line, .init(outcome: .confirmed, summary: "CONFIRMED: " + evidence))
@@ -6838,7 +7241,7 @@ final class Agent: ObservableObject {
         // consequential or not, whatever the answer's wording says.
         if !unconfirmedItems.contains(kind) { unconfirmedItems.append(kind) }
         if consequential { log("  the unconfirmed item is consequential") }
-        finish(ok: true, text)
+        finish(ok: true, text, capturedView: png)
     }
 
     /// Items this run finished without confirming (reported to the user with a screenshot).
@@ -6849,9 +7252,9 @@ final class Agent: ObservableObject {
     /// Set when the run ends with a distinct status (`unconfirmedStatus`); nil otherwise.
     private(set) var finishStatus: String?
 
-    fileprivate func finish(ok: Bool, _ text: String) {
+    fileprivate func finish(ok: Bool, _ text: String, capturedView: Data? = nil, interrupted: Bool = false) {
         if let context = executionContext, TaskExecution.current !== context {
-            TaskExecution.$current.withValue(context) { finish(ok: ok, text) }; return
+            TaskExecution.$current.withValue(context) { finish(ok: ok, text, capturedView: capturedView, interrupted: interrupted) }; return
         }
         guard isRunning else { return }
         delegation?.cancelAll()
@@ -6902,11 +7305,12 @@ final class Agent: ObservableObject {
         if ok, !declined.isEmpty, text != "Stopped", !text.lowercased().contains("skipped by you") { text += "\n" + declined.summary }
         let progressed = steps.filter { $0.state == .ok }.count >= 10
         let limit = progressed ? 12 : 3
-        let continues = !isolatedBrowserJob && !externalRun && !existingBackgroundOnly && !ok && !isTest && !runDry && qa == nil && autoContinues < limit
+        let continues = commandHistoryEligible && !interrupted && !isolatedBrowserJob && !externalRun && !existingBackgroundOnly && !ok && !isTest && !runDry && qa == nil && autoContinues < limit
+            && pendingVerification?.kind != "connection_call" && declinedConnectionCalls.isEmpty
             && (text.hasPrefix("Ran out of steps") || text.hasPrefix("I got stuck on"))
         // Persist before publishing completion to callbacks, receipts, history or notifications.
         if !continues {
-            if !TaskStore.shared.finish(taskRecordID, ok: ok, answer: journalText(text)) {
+            if !TaskStore.shared.finish(taskRecordID, ok: ok, answer: journalText(text), interrupted: interrupted) {
                 ok = false
                 text = "Completion could not be saved. Inspect the existing outcome before retrying. " + text
             } else if ok, let saved = TaskStore.shared.record(taskRecordID), saved.state != .succeeded {
@@ -6946,8 +7350,11 @@ final class Agent: ObservableObject {
         BrowserBridge.shared.endActivityRun()
         // A run with a Telegram card gets its final view captured now, and the task tab's release waits for it.
         finalCapture = nil
-        if !runDry, telegramOwned || runBackground, Telegram.shared.hasCard(for: taskRecordID) {
-            let capture = Task { [weak self] () -> Data? in await self?.telegramScreenshot() }
+        if !runDry, !interrupted, !Safety.screenLocked, telegramOwned || runBackground, Telegram.automaticScreenshots, Telegram.shared.hasCard(for: taskRecordID) {
+            let capture = Task { [weak self] () -> Data? in
+                if let capturedView { return capturedView }
+                return await self?.telegramScreenshot()
+            }
             finalCapture = (taskRecordID, capture)
             Background.holdCleanup(until: capture)
         }
@@ -6957,7 +7364,7 @@ final class Agent: ObservableObject {
         WorkingBadge.shared.hide()
         Replay.Recorder.shared.end(ok: ok)
         if !isTest { recordStats(ok: ok, answer: text) }
-        if !isTest {
+        if !isTest, commandHistoryEligible {
             let freshWork = delegation?.hasJobs == true
             if freshWork { ReplayCache.shared.corrected(request: request) }
             // A run that worked becomes a hint for similar requests from the same place; one that was offered a hint
@@ -6969,15 +7376,24 @@ final class Agent: ObservableObject {
                 ReplayCache.shared.outcome(ok: ok)
             }
         }
-        if !isTest { History.shared.add(.init(date: started, request: runDry ? "Dry run: \(request)" : runBackground ? "In the background: \(request)" : request, answer: text, ok: ok,
+        if !isTest, commandHistoryEligible { History.shared.add(.init(id: historyEntryID, date: started, request: runDry ? "Dry run: \(request)" : runBackground ? "In the background: \(request)" : request, answer: text, ok: ok,
                                  steps: steps.map(\.text), app: targetApp?.cleanName, result: runResult,
                                  trace: trace.isEmpty ? nil : trace, readText: readText.map { String($0.prefix(8_000)) },
                                  task: continuation.map { $0.task ?? $0.request },
                                  threadID: continuation.map { $0.threadID ?? $0.id }, parentID: continuation?.id,
                                  requiresFreshWork: delegation?.hasJobs == true)) }
-        if !isTest, let problem = History.shared.saveError { log("⚠️ history: " + problem) }
+        if !isTest, commandHistoryEligible, let problem = History.shared.saveError { log("⚠️ history: " + problem) }
         session = nil
         TaskStore.shared.setTimings(taskRecordID, milliseconds: runtimeTimings)
+        if let workspaceID, let taskRecordID {
+            var reply = journalText(text)
+            if let card = runResult {
+                let rows = card.items.map { [$0.title, $0.subtitle, $0.detail, $0.link].compactMap { $0 }.joined(separator: " · ") }
+                let detail = ([card.text].compactMap { $0 } + rows).joined(separator: "\n")
+                if !detail.isEmpty, detail != text { reply += "\n\n" + journalText(detail) }
+            }
+            WorkspaceModel.shared.finish(workspaceID, task: taskRecordID, reply: reply, files: outputFiles, failed: !ok)
+        }
         onFinish(text, ok)
         // Out of steps or stalled on one step isn't the end of the task: carry on by itself (a few times), with the
         // history as context, instead of waiting for the user to type "continue". Only Stop really stops.
@@ -6985,7 +7401,11 @@ final class Agent: ObservableObject {
 
         // A background run tells the user when it's through (not at a pause it carries on from by itself).
         let needsLook = !ok && finishStatus == Self.unconfirmedStatus
-        if wasBackground, !isolatedBrowserJob, !isTest, !continues { Notifier.finished(request: request, answer: text, ok: ok, result: runResult, needsLook: needsLook) }
+        if wasBackground, !isolatedBrowserJob, !isTest, !continues {
+            Notifier.finished(request: usedConnectionContext ? "Connection task" : request,
+                              answer: usedConnectionContext ? "Open Clinqy for the result." : text, ok: ok,
+                              result: usedConnectionContext ? nil : runResult, needsLook: needsLook)
+        }
         if !continues, let receipt = runReceiptID {
             let completedSteps = steps.map(\.text)
             let timings = runtimeTimings
@@ -7001,9 +7421,22 @@ final class Agent: ObservableObject {
         if continues {
             autoContinues += 1
             log("auto-continue \(autoContinues)/\(limit) after: \(text.prefix(60))")
+            let originalRun = runID
+            let originalTask = taskRecordID
+            let originalEntry = finishedHistoryEntry
+            let originalBackground = runBackground
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-                guard let self, !self.isRunning else { return }
-                self.submit("continue", auto: true)
+                guard let id = originalTask, let record = TaskStore.shared.record(id), !record.state.terminal else { return }
+                // Another request can start or even finish during this delay. Never change its context.
+                guard let self, self.runID == originalRun, self.taskRecordID == id, !self.isRunning,
+                      let originalEntry, !Safety.screenLocked, !self.inputPanelVisible, !Recorder.shared.isRecording else {
+                    if self?.runID == originalRun || self?.taskRecordID != id {
+                        TaskStore.shared.finish(id, ok: false, answer: "Automatic retry paused. Review the outcome in Tasks & Recovery.", interrupted: true)
+                    }
+                    return
+                }
+                self.continuation = originalEntry
+                self.submit("continue", auto: true, background: originalBackground, taskID: id)
             }
         }
     }
@@ -7180,6 +7613,9 @@ struct Observation {
     /// Reads the frontmost app's UI off the main thread, so the buddy never stutters while we look.
     @MainActor
     static func capture(_ preferred: NSRunningApplication?) async -> Observation {
+        if Safety.screenLocked, !Background.active || Background.nativeWindowID != nil {
+            return Observation(app: nil, elements: [], fingerprint: 0, window: "Mac locked. No desktop observation available.")
+        }
         if Background.active {
             if NativeBackgroundCapability.enabled, Background.tab == nil, let app = Background.app,
                let windowID = Background.nativeWindowID {

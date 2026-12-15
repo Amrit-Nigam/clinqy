@@ -91,6 +91,18 @@ for line in sys.stdin:
                                    "item": {"type": kind, "id": "tool-1"}})
             continue
         event("turn/started", {"threadId": "thread-1", "turn": {"id": turn_id}})
+        if scenario == "commentary-only":
+            event("item/completed", {"threadId": "thread-1", "turnId": turn_id,
+                                     "item": {"id": "note", "type": "agentMessage", "text": "Example only", "phase": "commentary"}})
+            event("turn/completed", {"threadId": "thread-1", "turn": {"id": turn_id, "status": "completed"}})
+            continue
+        if scenario == "stream":
+            event("item/started", {"threadId":"thread-1", "turnId":turn_id,
+                                   "item":{"type":"agentMessage","id":"note","phase":"commentary"}})
+            event("item/agentMessage/delta", {"threadId":"thread-1", "turnId":turn_id,
+                                              "itemId":"note", "delta":"Do not show commentary"})
+            event("item/started", {"threadId":"thread-1", "turnId":turn_id,
+                                   "item":{"type":"agentMessage","id":"message","phase":"final_answer"}})
         event("item/agentMessage/delta", {"threadId": "wrong-thread", "turnId": turn_id,
                                            "itemId": "bogus", "delta": "WRONG"})
         event("item/agentMessage/delta", {"threadId": "thread-1", "turnId": "old-turn",

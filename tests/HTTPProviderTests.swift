@@ -1,7 +1,75 @@
 import Foundation
 @main struct HTTPProviderTests {
+    static func checkLogins() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("clinqy logins \(UUID())")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer {
+            try? FileManager.default.removeItem(at: directory)
+            for name in ["CODEX", "CLAUDE", "PROVIDER"] { unsetenv("CLINQY_FIXTURE_" + name) }
+        }
+        func fixture(_ name: String, _ body: String) throws {
+            let url = directory.appendingPathComponent(name)
+            let script = """
+            #!/bin/sh
+            [ -z "$OPENAI_API_KEY$ANTHROPIC_API_KEY$OPENAI_BASE_URL" ] || exit 3
+            [ "$CODEX_HOME" = "fixture-home" ] || exit 4
+            \(body)
+            """
+            try script.write(to: url, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
+            setenv("CLINQY_FIXTURE_" + name.uppercased(), url.path, 1)
+        }
+        let saved = ProcessInfo.processInfo.environment
+        let fixtures = ["CODEX_HOME": "fixture-home", "OPENAI_API_KEY": "fake", "ANTHROPIC_API_KEY": "fake",
+                        "OPENAI_BASE_URL": "http://localhost:4321/v1"]
+        for (name, value) in fixtures { setenv(name, value, 1) }
+        defer {
+            for name in fixtures.keys {
+                if let previous = saved[name] { setenv(name, previous, 1) } else { unsetenv(name) }
+            }
+        }
+        setenv("CLINQY_FIXTURE_PROVIDER", "auto", 1)
+        try fixture("claude", #"[ "$3 $4 $5" = "auth status --json" ] || exit 2; echo '{"loggedIn":false}'; exit 1"#)
+        try fixture("codex", #"[ "$*" = "login status" ] || exit 2; echo 'Logged in using ChatGPT' >&2"#)
+        Provider.refreshLogins()
+        precondition(Provider.claudeCLI.login == .signedOut && !Provider.claudeCLI.isConfigured)
+        precondition(Provider.codexCLI.login == .signedIn && Provider.current == .codexCLI)
+        try fixture("claude", #"echo '{"loggedIn":true}'"#)
+        Provider.refreshLogins(force: true)
+        precondition(Provider.current == .claudeCLI)
+        setenv("CLINQY_FIXTURE_PROVIDER", "codex-cli", 1)
+        try fixture("claude", #"echo '{"loggedIn":false}'; exit 1"#)
+        try fixture("codex", #"echo 'Not logged in' >&2; exit 1"#)
+        Provider.refreshLogins(force: true)
+        precondition(!Provider.codexCLI.isConfigured && Provider.current == .codexCLI)
+        setenv("CLINQY_FIXTURE_PROVIDER", "auto", 1)
+        precondition(Provider.current == .openai && Provider.compatible.key == nil)
+        precondition(Provider.codexCLI.loginResult(status: 0, output: "Logged in using an API key") == .cliKey)
+        precondition(Provider.claudeCLI.loginResult(status: 1, output: "bad configuration") == .unknown)
+        precondition(CLIEnvironment.resolve("codex", explicit: directory.path) == nil)
+        precondition(Provider.codexCLI.modelSetting == "CODEX_MODEL" && Provider.openai.modelSetting == "OPENAI_MODEL")
+        print("PASS: terminal status, refresh, explicit selection, API isolation, auto fallback and model settings")
+    }
+
     static func main() async throws {
+        try checkLogins()
         let base = CommandLine.arguments[1]
+        setenv("CLINQY_FAKE_TRANSPORT", "exec", 1)
+        do {
+            _ = try APIChat(provider: .codexCLI, system: "Text only", model: "fixture", requiresToolIsolation: true)
+            preconditionFailure("Text-only feature accepted Codex exec")
+        } catch { precondition(error.localizedDescription.contains("require Codex app-server")) }
+        unsetenv("CLINQY_FAKE_TRANSPORT")
+        let restricted = try APIChat(provider: .codexCLI, system: "Text only", model: "fixture", requiresToolIsolation: true)
+        do {
+            _ = try await restricted.send("Test no fallback", image: nil)
+            preconditionFailure("Unverified transport accepted")
+        } catch {
+            precondition(restricted.effectiveTransport == "app-server")
+            precondition(error.localizedDescription.contains("tool restrictions"))
+        }
+        restricted.close()
+        print("PASS: text-only Codex transport rejects exec and never falls back")
         for mode in ["normal", "shrink", "compact", "oversize", "custom", "throttle", "header", "throttle-repeat", "quota"] {
             setenv("OPENAI_BASE_URL", base + "/" + mode, 1)
             let chat = try APIChat(provider: .openai, system: mode == "custom" ? "User-supplied instructions" : AgentPrompt.system, model: "gpt-test")

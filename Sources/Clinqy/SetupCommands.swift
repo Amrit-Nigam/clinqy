@@ -110,6 +110,8 @@ enum SetupCommands {
     nonisolated static let names: Set<String> = ["model", "models", "connect", "settings", "config", "permissions", "doctor", "check", "extension", "update"]
 
     static func run(_ command: String, _ args: [String]) -> Never {
+        if ["permissions", "doctor", "check", "extension"].contains(command),
+           let issue = DesktopLaunch.relayIssue { exit(failed(issue)) }
         let code: Int32
         switch command {
         case "model", "models": code = model(args)
@@ -145,22 +147,24 @@ enum SetupCommands {
     /// nil when ready to try; otherwise what to do first.
     private static func notReady(_ p: Provider) -> String? {
         switch p {
-        case .claudeCLI:
-            guard AgySession.claudePath != nil else { return "Claude Code isn't installed: curl -fsSL https://claude.ai/install.sh | bash" }
-            return Provider.isClaudeLoggedIn ? nil : "Claude Code isn't logged in: run `claude` once in a terminal and log in"
-        case .agyCLI, .codexCLI:
-            return p.cliPath == nil ? "\(name(p)) isn't installed (or set \(name(p).uppercased())_PATH in the settings file)" : nil
+        case .claudeCLI, .codexCLI, .agyCLI:
+            guard p.cliPath != nil else { return "\(name(p)) isn't installed (or set \(name(p).uppercased())_PATH in the settings file)" }
+            if p.login == .signedOut {
+                return "\(p.displayName) isn't signed in. Run \(p == .codexCLI ? "codex login" : "claude auth login") in Terminal."
+            }
+            return p.login.ready ? nil : "Couldn't confirm the \(p.displayName) login. Check \(name(p)) \(p == .codexCLI ? "login status" : "auth status") in Terminal."
         case .ollama:
             let has = ["/opt/homebrew/bin/ollama", "/usr/local/bin/ollama", "/Applications/Ollama.app"].contains { FileManager.default.fileExists(atPath: $0) }
             return has ? nil : "Ollama isn't installed: https://ollama.com/download, then ollama pull qwen3-vl"
         case .compatible:
-            return Config.value("OPENAI_BASE_URL") == nil ? "set OPENAI_BASE_URL and LOCAL_MODEL in the settings file (Clinqy settings)" : nil
+            return p.configuredBaseURL == nil ? "set OPENAI_COMPATIBLE_BASE_URL and LOCAL_MODEL in the settings file (Clinqy settings)" : nil
         default:
             return p.key == nil ? "no API key yet: run `Clinqy settings` and paste it after the \(ModelChoice.from(p).keyName ?? "key")= line" : nil
         }
     }
 
     private static func model(_ args: [String]) -> Int32 {
+        Provider.refreshLogins()
         let first = args.first?.lowercased()
         let provider: Provider
         switch first {
@@ -170,8 +174,8 @@ enum SetupCommands {
                   + (isAuto ? " — picked automatically (Clinqy model <name> to choose)" : ""))
             print("\nChoices (Clinqy model <name> [model-id], or Clinqy model auto):")
             for c in choices {
-                let state = notReady(c.choice.provider) == nil ? (c.choice.provider.isCLI ? "installed" : "ready")
-                    : (c.choice.provider.isCLI ? "not installed" : "needs setup")
+                let state = c.choice.provider.isCLI ? c.choice.provider.login.rawValue
+                    : (notReady(c.choice.provider) == nil ? "ready" : "needs setup")
                 print("  \(c.choice.provider == p ? "*" : " ") \(c.name.padding(toLength: 11, withPad: " ", startingAt: 0)) \(c.what.padding(toLength: 38, withPad: " ", startingAt: 0)) \(state)")
             }
             return 0
@@ -188,14 +192,10 @@ enum SetupCommands {
             }
             var s: [String: String?] = ["PROVIDER": c.provider.rawValue, "USE_AGY": c == .agy ? "1" : nil]
             let id = args.count > 1 ? args[1] : nil
-            switch c {
-            case .claude: if let id { s["CLAUDE_MODEL"] = id }
-            case .agy: if let id { s["AGY_MODEL"] = id }
-            case .ollama:
+            if let id { s[c.provider.modelSetting] = id }
+            if c == .ollama {
                 s["LOCAL_MODEL"] = id ?? Config.value("LOCAL_MODEL") ?? "qwen3-vl"
-                s["OPENAI_BASE_URL"] = Config.value("OPENAI_BASE_URL") ?? "http://localhost:11434/v1"
-            case .compatible: if let id { s["LOCAL_MODEL"] = id }
-            default: if let id { s["CLAUDE_MODEL"] = id }
+                s[c.provider.baseURLSetting] = c.provider.baseURL
             }
             do { try Config.write(s) } catch { return failed("couldn't save the settings file: \(error.localizedDescription)") }
             provider = c.provider
@@ -212,7 +212,7 @@ enum SetupCommands {
         case .success:
             print(String(format: "✓ It works (%.1f s).", Date().timeIntervalSince(started)))
             // A running Clinqy read the old setting when it started.
-            if first != "test", appRunning { print("Restarting Clinqy so it uses it."); restartAppIfRunning() }
+            if first != "test", appRunning { restartAppIfRunning() }
             return 0
         case .failure(let error):
             print("✗ It didn't answer: \(error.localizedDescription)")
@@ -239,10 +239,14 @@ enum SetupCommands {
     }
 
     private static func restartAppIfRunning() {
-        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.amritnigam.clinqy")
-            .first(where: { $0.processIdentifier != getpid() }) else { return }
-        app.terminate()
+        guard let app = DesktopLaunch.running else { return }
+        guard !DesktopLaunch.isPreview, DesktopLaunch.matches(app.bundleURL), app.isFinishedLaunching else {
+            print("Restart the running copy of Clinqy to use the new model.")
+            return
+        }
+        guard app.terminate() else { print("Restart Clinqy to use the new model."); return }
         for _ in 0..<30 where !app.isTerminated { usleep(100_000) }
+        guard app.isTerminated else { print("Reopen Clinqy after it finishes quitting."); return }
         openApp()
     }
 
@@ -287,22 +291,25 @@ enum SetupCommands {
     private static func openApp() {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        p.arguments = ["-g", "-b", "com.amritnigam.clinqy"]
-        try? p.run()
+        p.arguments = DesktopLaunch.openArguments()
+        do { try p.run() } catch { return }
         p.waitUntilExit()
     }
 
     private static var appRunning: Bool {
-        NSRunningApplication.runningApplications(withBundleIdentifier: "com.amritnigam.clinqy").contains { $0.processIdentifier != getpid() }
+        DesktopLaunch.running != nil
     }
 
     /// Opens a clinqy:// link in the running app (starting it first), with the token only local programs can read.
     private static func link(_ host: String, _ query: [String: String] = [:]) -> Bool {
+        guard DesktopLaunch.relayIssue == nil else { return false }
         if !appRunning {
+            guard !DesktopLaunch.isPreview else { return false }
             openApp()
             for _ in 0..<50 where !appRunning { usleep(100_000) }
             usleep(1_500_000)
         }
+        guard appRunning, DesktopLaunch.relayIssue == nil else { return false }
         let tokenURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/clinqy/cli-token")
         guard let token = try? String(contentsOf: tokenURL, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
         var c = URLComponents()
@@ -312,21 +319,26 @@ enum SetupCommands {
         guard let url = c.url else { return false }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        p.arguments = ["-g", url.absoluteString]
-        try? p.run()
+        p.arguments = DesktopLaunch.openArguments(url: url)
+        do { try p.run() } catch { return false }
         p.waitUntilExit()
         return p.terminationStatus == 0
     }
 
     /// The app's own view of its permissions and the extension (this process's permissions would be the terminal's).
     private static func status() -> [String: Any]? {
+        let originalPID = DesktopLaunch.running?.processIdentifier
         let id = "s\(getpid())-\(Int.random(in: 1000...9999))"
         guard link("status", ["id": id]) else { return nil }
         let file = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Clinqy/cli/\(id).json")
-        for _ in 0..<60 {
+        for poll in 0..<60 {
             if let data = try? Data(contentsOf: file), let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
                 try? FileManager.default.removeItem(at: file)
                 return obj
+            }
+            if DesktopLaunch.retryStatus(poll: poll, preview: DesktopLaunch.isPreview, originalPID: originalPID,
+                                         currentPID: DesktopLaunch.running?.processIdentifier) {
+                _ = link("status", ["id": id])
             }
             usleep(250_000)
         }
@@ -338,13 +350,15 @@ enum SetupCommands {
     }
 
     private static func permissions() -> Int32 {
-        guard let s = status() else { return failed("Clinqy didn't answer. Is it installed in /Applications?") }
+        guard let s = status() else { return failed(DesktopLaunch.noStatusMessage) }
         let lacking = missing(s)
         if lacking.isEmpty { print("✓ All permissions are on."); return 0 }
-        _ = link("permissions")
+        guard link("permissions") else { return failed(DesktopLaunch.noStatusMessage) }
         print("Clinqy needs: \(lacking.joined(separator: ", ")).")
         print("I asked macOS for them: turn each one on for Clinqy in System Settings → Privacy & Security.")
-        print("After turning on Screen Recording, macOS restarts Clinqy (or quit and open it again). Then run: Clinqy permissions")
+        if lacking.contains("Screen Recording") {
+            print("If macOS requests a restart, reopen this copy of Clinqy and run its permissions check again.")
+        }
         return 1
     }
 
@@ -356,7 +370,7 @@ enum SetupCommands {
 
     /// Clinqy loads its own extension (extensions page → Developer mode → Load unpacked), then waits until it connects.
     private static func extensionInstall(_ browser: String?) -> Int32 {
-        guard let s = status() else { return failed("Clinqy didn't answer. Is it installed in /Applications?") }
+        guard let s = status() else { return failed(DesktopLaunch.noStatusMessage) }
         func connected(_ status: [String: Any]) -> Bool {
             guard let browser else { return status["extension"] as? Bool == true }
             let names = ["chrome": "Google Chrome", "arc": "Arc", "brave": "Brave Browser", "edge": "Microsoft Edge"]
@@ -391,6 +405,9 @@ enum SetupCommands {
 
     /// `Clinqy update [--check]`: is a newer Clinqy for Mac out? Without --check, installs it and reopens Clinqy.
     private static func update(_ args: [String]) -> Int32 {
+        guard !DesktopLaunch.isPreview || args.contains("--check") else {
+            return failed("Local previews can only check for updates. Use the installed app to update Clinqy.")
+        }
         let sem = DispatchSemaphore(value: 0)
         nonisolated(unsafe) var found: Result<Updater.Release?, Error> = .success(nil)
         Task.detached { do { found = .success(try await Updater.newestRelease()) } catch { found = .failure(error) }; sem.signal() }
@@ -448,6 +465,7 @@ enum SetupCommands {
     // ── Doctor ──
 
     private static func doctor() -> Int32 {
+        Provider.refreshLogins()
         var ok = true
         let p = Provider.current
         if let fix = notReady(p) { ok = false; print("✗ Model: \(name(p)): \(fix)") } else {
@@ -497,7 +515,7 @@ enum SetupCommands {
             }
         } else {
             ok = false
-            print("✗ Clinqy app: didn't answer (is it in /Applications?)")
+            print("✗ Clinqy app: " + DesktopLaunch.noStatusMessage)
         }
         let onPath = FileManager.default.isExecutableFile(atPath: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/clinqy").path)
         print(onPath ? "✓ The clinqy command: ~/.local/bin/clinqy" : "· The clinqy command: not on the PATH yet (Clinqy installs it when it starts)")

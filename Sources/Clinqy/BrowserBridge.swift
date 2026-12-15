@@ -283,8 +283,8 @@ final class BrowserBridge: ObservableObject {
 
     /// The extension version this app was built with (extension/manifest.json). A browser still running an older
     /// copy is told to reload it from disk, once per version, so updates never need a manual reload.
-    static let extensionVersion = "1.9.16"
-    static let extensionBuild = "2026-11-browser-reliability-4"
+    static let extensionVersion = "1.9.17"
+    static let extensionBuild = "2026-12-capture-3"
     /// Reloads asked for, per old version. Each browser on that version needs its own (asking once per version left a
     /// second browser running its old worker); the cap keeps a browser that stays old from being reloaded forever.
     private var reloadAsked: [String: Int] = [:]
@@ -300,7 +300,7 @@ final class BrowserBridge: ObservableObject {
             let browser = self?.owners[key].map { URL(fileURLWithPath: $0).deletingPathExtension().lastPathComponent } ?? "a browser"
             Agent.writeLog("browser extension v\(version) connected in \(browser), app expects v\(Self.extensionVersion) build \(Self.extensionBuild): reloading it")
         }
-        Self.refreshInstalledCopy()
+        guard Self.refreshInstalledCopy() else { return }
         Task { _ = try? await request(conn, ["cmd": "reload"], timeout: 5) }
     }
 
@@ -330,20 +330,19 @@ final class BrowserBridge: ObservableObject {
 
     /// The browser loads the extension from a copy in Application Support (setup made it): after an app update that
     /// copy is still the old one, so a reload would only bring the old version back. Puts this app's copy there first.
-    private static func refreshInstalledCopy() {
-        let fm = FileManager.default
-        let installed = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Clinqy/extension")
-        guard let bundled = Bundle.main.url(forResource: "extension", withExtension: nil), fm.fileExists(atPath: installed.path) else { return }
-        let unchanged = ["manifest.json", "bridge.js", "page.js", "activity.js"].allSatisfy {
-            fm.contentsEqual(atPath: installed.appendingPathComponent($0).path, andPath: bundled.appendingPathComponent($0).path)
+    @discardableResult
+    private static func refreshInstalledCopy() -> Bool {
+        do {
+            guard let prepared = try BundledBrowserExtension.prepare(installMissing: false) else {
+                Agent.writeLog("No managed browser extension to update. Load the current copy from Set Up Clinqy.")
+                return false
+            }
+            if prepared.changed { Agent.writeLog("updated the browser extension's files to v\(Self.extensionVersion)") }
+            return true
+        } catch {
+            Agent.writeLog("couldn't update the browser extension: \(error.localizedDescription)")
+            return false
         }
-        guard !unchanged else { return }
-        for name in (try? fm.contentsOfDirectory(atPath: bundled.path)) ?? [] {
-            let target = installed.appendingPathComponent(name)
-            try? fm.removeItem(at: target)
-            try? fm.copyItem(at: bundled.appendingPathComponent(name), to: target)
-        }
-        Agent.writeLog("updated the browser extension's files to v\(Self.extensionVersion)")
     }
 
     /// Asks every connected browser to reload the extension (after it's been updated on disk).
@@ -393,6 +392,20 @@ final class BrowserBridge: ObservableObject {
     func isConnected(_ app: NSRunningApplication) -> Bool {
         guard let bundle = app.bundleURL?.resolvingSymlinksInPath().path else { return false }
         return owners.contains { connections[$0.key] != nil && $0.value == bundle }
+    }
+
+    enum ExtensionConnection: Equatable {
+        case disconnected, identifying, outdated, ready
+    }
+
+    func extensionConnection(for app: NSRunningApplication) -> ExtensionConnection {
+        guard let bundle = app.bundleURL?.resolvingSymlinksInPath().path else { return .disconnected }
+        let profiles = owners.filter { connections[$0.key] != nil && $0.value == bundle }.map(\.key)
+        guard !profiles.isEmpty else { return .disconnected }
+        if profiles.contains(where: {
+            handshakes[$0]?.version == Self.extensionVersion && handshakes[$0]?.build == Self.extensionBuild
+        }) { return .ready }
+        return profiles.contains(where: { handshakes[$0] == nil }) ? .identifying : .outdated
     }
 
     private var activityRunning = false
@@ -893,6 +906,45 @@ final class BrowserBridge: ObservableObject {
         if activityRunning { activityTabs[page.connection, default: []].insert(tabID) }
         body["cmd"] = cmd
         return try await request(conn, body, timeout: timeout)
+    }
+
+    private struct AnnotatedDocument: Hashable {
+        let connection: ObjectIdentifier
+        let tab: Int
+        let document: String
+
+        init?(_ page: Page) {
+            guard let tab = page.tabId, let document = page.documentID else { return nil }
+            self.connection = page.connection; self.tab = tab; self.document = document
+        }
+    }
+
+    private var annotationStorage: [AnnotatedDocument: Date] = [:]
+    private var annotatedDocuments: [AnnotatedDocument: Date] {
+        get { transport?.annotatedDocuments ?? annotationStorage }
+        set { if let transport { transport.annotatedDocuments = newValue } else { annotationStorage = newValue } }
+    }
+
+    func annotate(_ marks: [[String: Any]], on page: Page) async throws -> Int {
+        guard let document = AnnotatedDocument(page),
+              handshakes[page.connection]?.capabilities.contains("anchored-annotations") == true else {
+            throw BridgeError.failed("Showing browser annotations needs the current Clinqy extension in the visible browser tab.")
+        }
+        annotatedDocuments = annotatedDocuments.filter { $0.value > Date() }
+        // Even if the reply is interrupted, treat the overlay as potentially present for capture.
+        annotatedDocuments[document] = Date().addingTimeInterval(25)
+        let response = try await perform("annotate", on: page, ["marks": marks])
+        return response["shown"] as? Int ?? 0
+    }
+
+    func captureWithoutAnnotations<T>(_ page: Page?, capture: () async -> T?) async -> T? {
+        guard let page, let document = AnnotatedDocument(page), let expiry = annotatedDocuments[document], expiry > Date() else {
+            return await capture()
+        }
+        let hidden = (try? await perform("annotationCaptureVisibility", on: page, ["hidden": true]))?["hidden"] as? Bool == true
+        let captured = hidden ? await capture() : nil
+        _ = try? await perform("annotationCaptureVisibility", on: page, ["hidden": false])
+        return captured
     }
 
     /// What a scroll did, as the page reports it. `moved == false` at a boundary (or on a page that swallows the

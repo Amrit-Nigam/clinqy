@@ -95,6 +95,15 @@ struct TelegramUITests {
         let secretHTML = RunCard.render(secret)
         check(!secretHTML.contains("Bank password") && secretHTML.contains("answer it on your Mac"), "private question text never reaches the card")
         check(texts(RunCard.keyboard(secret)) == [["🖥 Open on Mac", "⏹ Stop"]], "private wait offers only Open on Mac and Stop")
+        check(RunCard.progress(m) == "#ab12cd34 · Working · step 4 · 2/4 checked",
+              "watch notices carry counts without title, action or checklist text")
+        check(!RunCard.compact(secret).contains("Bank password") && !RunCard.compact(waiting).contains("Which city") &&
+              texts(RunCard.compactControls(waiting)) == [["Open on Mac", "Stop"]],
+              "compact controls never show question details or offer answers")
+        var attempt = m
+        attempt.callbackID = "ab12cd34.123abc45"
+        check(RunCard.compactControls(attempt).first?.first?.data == "c:ab12cd34.123abc45:pause",
+              "compact controls bind to a single live attempt")
 
         var paused = m; paused.phase = .paused
         check(texts(RunCard.keyboard(paused)) == [["▶️ Resume", "🖐 Take over", "⏹ Stop"]], "Paused → Resume · Take over · Stop")
@@ -104,6 +113,8 @@ struct TelegramUITests {
 
         var done = m; done.phase = .done; done.outcome = "Submitted the form. Confirmation at https://example.com/ok"; done.link = "https://example.com/ok"
         let doneKeys = RunCard.keyboard(done)
+        check(RunCard.compactControls(done).isEmpty && !RunCard.compact(done).contains("example.com"),
+              "compact controls expire on completion")
         check(texts(doneKeys) == [["📄 Result", "📸 Screenshot", "🔁 Run again"], ["🔗 Open link"]], "Done → Result · Screenshot · Run again · Open link")
         check(doneKeys[1][0].url == "https://example.com/ok" && doneKeys[1][0].json["url"] == "https://example.com/ok" && doneKeys[1][0].json["callback_data"] == nil, "Open link is a URL button")
         let doneHTML = RunCard.render(done)

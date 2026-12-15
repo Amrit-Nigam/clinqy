@@ -4,9 +4,20 @@ import fs from 'node:fs';
 import assert from 'node:assert/strict';
 const calls = [];
 const event = { addListener() {} };
-const storage = { async get() { return { opened: [10] }; }, async set() {}, async remove() {} };
+const storage = { async get() { return { opened: [10], map10: {frameTokens: {0:{}, 7:{}}} }; }, async set() {}, async remove() {} };
 const chrome = {
-  scripting: {async executeScript(request) { if (request.args?.length === 1 && typeof request.args[0] === "boolean") calls.push(["captureVisibility", request.args[0]]); return []; }},
+  scripting: {async executeScript(request) {
+    if (request.func.name === 'visibility') {
+      const {tabId,frameIds} = request.target;
+      const frame = frameIds[0];
+      context.window = {
+        __clinqyActivity: {setCaptureHidden: hidden => calls.push(['activity',tabId,frame,hidden])},
+        __clinqy: {setAnnotationCaptureHidden: hidden => calls.push(['annotation',tabId,frame,hidden])}
+      };
+      request.func(...request.args);
+    }
+    return [];
+  }},
   storage: { session: storage, local: storage },
   runtime: { onStartup: event, onInstalled: event },
   alarms: { create() {}, onAlarm: event },
@@ -34,8 +45,14 @@ assert.equal(calls.filter(c => c[0] === 'Page.captureScreenshot').length, 1);
 console.log('PASS background screenshot targets the task tab without activating a window');
 console.log('PASS unrelated tabs and implicit foreground captures are rejected');
 
-assert.deepEqual(calls.filter(c=>c[0]==='captureVisibility').slice(0,2), [['captureVisibility',true],['captureVisibility',false]]);
-chrome.debugger.sendCommand = async (target, method) => { if (method === 'Page.captureScreenshot') throw Error('capture failed'); return {}; };
+const overlays = hidden => [['activity',10,0,hidden],['annotation',10,0,hidden],['annotation',10,7,hidden]];
+function checkCapture() {
+  assert.deepEqual(calls.filter(c=>['activity','annotation','Page.captureScreenshot'].includes(c[0]))
+    .map(c=>c[0]==='Page.captureScreenshot' ? ['shot'] : c), [...overlays(true), ['shot'], ...overlays(false)]);
+}
+checkCapture();
+calls.length = 0;
+chrome.debugger.sendCommand = async (target, method) => { if (method === 'Page.captureScreenshot') { calls.push([method]); throw Error('capture failed'); } return {}; };
 await assert.rejects(context.handle({cmd:'captureTask',tabId:10}), /capture failed/);
-assert.deepEqual(calls.filter(c=>c[0]==='captureVisibility').slice(-2), [['captureVisibility',true],['captureVisibility',false]]);
+checkCapture();
 console.log('PASS task feedback is hidden during screenshot and restored after capture failure');
