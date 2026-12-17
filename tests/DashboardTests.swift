@@ -17,6 +17,7 @@ struct DashboardTests {
         precondition(Provider.allCases.filter(\.isCLI).allSatisfy { $0.cliPath == nil })
         let original = try Data(contentsOf: Config.fileURL)
         NSApplication.shared.setActivationPolicy(.prohibited)
+        NSApplication.shared.applicationIconImage = NSImage(contentsOf: home.deletingLastPathComponent().appendingPathComponent("AppIcon.icns"))
         Brand.registerFonts()
 
         // A nil window ensures the test can never read the desktop, even if the gate regresses.
@@ -127,6 +128,61 @@ struct DashboardTests {
         Config.reload()
         precondition(Config.value("AUTONOMY") == "plan" && Config.value("ALLOWED_ORIGINS") == "example.org,example.com")
         print("PASS usage, validation, provider setup, model persistence, shortcuts and background settings")
+        try populatedViews(setup, model, home: home)
+    }
+
+    static func populatedViews(_ setup: OnboardingModel, _ model: DashboardModel, home: URL) throws {
+        let store = TaskStore.shared
+        for index in 1...16 {
+            let id = store.enqueue("Review project brief \(index)", source: .mac)!
+            precondition(store.start(id))
+            store.finish(id, ok: true, answer: "Ready")
+        }
+        let review = store.enqueue("Review the latest design changes", source: .mac)!
+        precondition(store.start(review) && store.update(review, state: .waiting))
+        let running = store.enqueue("Prepare the weekly studio report", source: .mac)!
+        precondition(store.start(running) && store.update(running, stage: "Reading project notes"))
+        let state = CompanionTasks.activity(store: store, supervisor: .shared, recentLimit: .max)
+        precondition(state.active == 2 && state.total == 18 && state.recent.count == 16)
+        let days = (1...14).map { day in
+            DailyUsage(day: String(format: "2026-12-%02d", day), requests: (day * 13) % 17 + 2,
+                       inputTokens: day * 100, outputTokens: day * 20)
+        }
+        let count = days.reduce(0) { $0 + $1.requests }
+        let row = ProviderUsage(provider: "ollama", requests: count, inputTokens: 10_500,
+                                outputTokens: 2_100, meteredRequests: count)
+        let usage = UsageSummary(requests: count, inputTokens: row.inputTokens, outputTokens: row.outputTokens,
+                                 meteredRequests: count, providers: [row], days: days)
+        model.open(.overview)
+        let host = NSHostingController(rootView: OnboardingView(model: setup, dashboardModel: model))
+        host.sizingOptions = []
+        let window = NSWindow(contentRect: NSRect(x: -5000, y: 0, width: 1080, height: 680),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentViewController = host
+        defer { window.contentViewController = nil }
+        for compact in [false, true] {
+            let size = compact ? CGSize(width: 900, height: 640) : CGSize(width: 1080, height: 680)
+            window.appearance = NSAppearance(named: compact ? .aqua : .darkAqua)
+            window.setContentSize(size)
+            for page in ["Overview", "Usage", "Agents"] {
+                model.destination = page == "Agents" ? .agents : .home
+                if page != "Agents" { model.page = page }
+                RunLoop.current.run(until: Date().addingTimeInterval(0.3))
+                model.summary = usage
+                RunLoop.current.run(until: Date().addingTimeInterval(0.28))
+                let fit = host.sizeThatFits(in: size)
+                precondition(fit.width <= size.width + 1 && fit.height <= size.height + 1)
+                if CommandLine.arguments.contains("--renders") {
+                    host.view.layoutSubtreeIfNeeded()
+                    let rep = host.view.bitmapImageRepForCachingDisplay(in: host.view.bounds)!
+                    host.view.cacheDisplay(in: host.view.bounds, to: rep)
+                    let file = page + (compact ? "-compact" : "") + ".png"
+                    try rep.representation(using: .png, properties: [:])!.write(to: home.appendingPathComponent(file))
+                }
+            }
+        }
+        precondition(store.records.count == 18 && store.record(running)?.state == .running)
+        print("PASS populated dashboard, 14-day data and long task history in both appearances")
     }
 
     static func checkLayout(_ setup: OnboardingModel, _ model: DashboardModel, _ size: CGSize) {

@@ -104,6 +104,18 @@ enum Secrets {
         check(screen().rows.count == 1 && row(parent).childCount == 1 && screen().attentionCount == 1, "group once")
         check(dashboard().total == 5 && dashboard().active == 1 && dashboard().recent.count == 3,
               "count all top-level tasks, with bounded recent rows")
+        let history = CompanionTasks.activity(store: store, supervisor: supervisor, recentLimit: .max)
+        check(history.recent.count == 4 && history.current.count == 1, "history includes older tasks without nested duplicates")
+        let reviewFilter = CompanionTasks.Filter.review
+        check(reviewFilter.matches(row(parent), active: true, query: "PARALLEL"), "review includes a child question under its parent")
+        check(reviewFilter.matches(history.recent.first!, active: false, query: "#"+unknown.uuidString.prefix(8).lowercased()),
+              "search finds an unverified result by short ID")
+        check(!CompanionTasks.Filter.completed.matches(history.recent.first!, active: false, query: ""),
+              "an unverified action is not a completed result")
+        check(!CompanionTasks.Filter.active.matches(history.recent.first!, active: false, query: ""),
+              "an ended task is never active")
+        check(!CompanionTasks.Filter.all.matches(row(parent), active: true, query: "fixture-secret"),
+              "history search cannot reveal a hidden worker title")
         check(dashboard().current == screen().rows && dashboard().recent.first?.phase == .unverified,
               "dashboard uses the same control and evidence states as the menu")
         check(row(parent).actions == [.stop], "coordinator cannot pause its children")

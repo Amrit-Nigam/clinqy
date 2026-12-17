@@ -48,6 +48,24 @@ enum CompanionTasks {
         let actions: [Action]
     }
 
+    enum Filter: String, CaseIterable {
+        case all = "All", active = "Active", review = "Needs review", completed = "Completed"
+
+        func matches(_ row: Row, active: Bool, query: String) -> Bool {
+            switch self {
+            case .all: break
+            case .active: guard active && row.phase != .queued else { return false }
+            case .review: guard [.attention, .waiting, .unverified].contains(row.phase) else { return false }
+            case .completed: guard !active && [.finished, .verified].contains(row.phase) else { return false }
+            }
+            let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            let id = text.hasPrefix("#") ? String(text.dropFirst()) : text
+            return text.isEmpty || row.title.localizedStandardContains(text)
+                || row.status.localizedStandardContains(text)
+                || (!id.isEmpty && row.id.uuidString.localizedCaseInsensitiveContains(id))
+        }
+    }
+
     struct Snapshot: Equatable {
         let rows: [Row]
         let activeCount: Int
@@ -92,13 +110,13 @@ enum CompanionTasks {
         }
     }
 
-    static func activity(store: TaskStore, supervisor: RunSupervisor) -> Activity {
+    static func activity(store: TaskStore, supervisor: RunSupervisor, recentLimit: Int = 3) -> Activity {
         let groups = Groups(store: store, supervisor: supervisor, includeHistory: true)
         let live = snapshot(groups, supervisor: supervisor)
         let recent = groups.history.sorted {
             if $0.updatedAt != $1.updatedAt { return $0.updatedAt > $1.updatedAt }
             return $0.id.uuidString < $1.id.uuidString
-        }.prefix(3).map { row($0, children: groups.children[$0.id] ?? [], supervisor: supervisor) }
+        }.prefix(max(0, recentLimit)).map { row($0, children: groups.children[$0.id] ?? [], supervisor: supervisor) }
         let verified = groups.history.reduce(0) { $0 + progress($1).verified }
         return Activity(total: groups.history.count + live.rows.count, active: live.activeCount,
                         verified: live.rows.reduce(verified) { $0 + $1.verified },

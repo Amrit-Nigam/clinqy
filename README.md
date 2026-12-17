@@ -92,6 +92,10 @@ Local previews enable the eyes by default. Set `CLINQY_COMPANION=0` at launch fo
 
 Right-click the eyes and choose **Dashboard**. The sidebar opens Chats, Agents, Projects, Skills, Automations, Memory, Connections and Settings. The tabs under Dashboard show Overview, Usage, AI & Model, Background and Shortcuts. Choose **Settings → On launch** to change the starting view.
 
+Press **⌘K** to find items across the workspace. In **Agents**, use **⌘F** to filter task titles, status or IDs. Parallel workers appear under their parent task. Open a row for details or use **Tasks & Recovery** for individual workers and result text. The sidebar shows your active provider and links to its model settings. Press **⌘,** for Settings and **⌘W** to close a window.
+
+**Usage** shows daily requests for up to 14 active days in the selected period. Select a bar to read its total. When all requests in the period have token data, you can switch the chart to tokens.
+
 Right-click the eyes and choose **Playback Mode**, or use **Dashboard → Settings → Playback mode**. **Automatic** listens for macOS video playback signals about once a second. It hides the cursor companion, floating face and notch, ends Live window sharing and pauses Mac screenshots, Read from Screen and background screen previews. It also prevents new virtual displays. After about 12 seconds without a playback signal, Clinqy restores the previous overlay preferences. Start Live sharing again manually when needed.
 
 Detection uses display sleep requests and, on supported Macs, the audio output activity flag for the Prime Video and TV apps. It reads no page titles, URLs, screen pixels or audio samples. Any player that sends a recognized signal can trigger it, including a video in another tab. Some players send no signal or keep it active while paused. Choose **Always On** before pressing Play if a player requires it, or **Off** to disable detection and resume screen tools. The choice persists across launches. An existing manual pause stays on after upgrading until you choose Automatic.

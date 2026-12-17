@@ -2,11 +2,12 @@
 # Offscreen Mac dashboard integration tests. The executable never starts the app delegate.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-if [[ ${1:-} != --skip-build ]]; then swift build -j 4; fi
+if [[ ${1:-} == --skip-build ]]; then shift; else swift build -j 4; fi
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 mkdir "$out/home" "$out/tmp"
 cp website/public/fonts/Geist*.woff2 "$out/"
+cp assets/AppIcon.icns "$out/"
 arch=$(uname -m)
 
 # Use SwiftPM's debug link inputs, omitting the desktop app's main.swift.
@@ -35,4 +36,8 @@ swiftc -parse-as-library -target "$arch-apple-macosx14.0" -I "$module" \
 # An explicit missing executable prevents fallback searches of Homebrew and /usr/local.
 env -i PATH=/usr/bin:/bin HOME="$out/home" CFFIXED_USER_HOME="$out/home" TMPDIR="$out/tmp/" \
     CLAUDE_PATH="$out/missing" CODEX_PATH="$out/missing" AGY_PATH="$out/missing" \
-    "$out/dashboard-tests" "$out/home"
+    "$out/dashboard-tests" "$out/home" ${1:+--renders}
+if [[ -n ${1:-} ]]; then
+    mkdir -p "$1"
+    cp "$out/home/"*.png "$1/"
+fi

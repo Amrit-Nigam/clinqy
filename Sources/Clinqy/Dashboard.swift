@@ -369,7 +369,6 @@ private final class ShortcutCaptureView: NSView {
 struct DashboardContentView: View {
     @ObservedObject var model: DashboardModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var chartVisible = false
 
     @AppStorage("backgroundMode") private var backgroundMode = false
     @AppStorage("notificationsEnabled") private var notificationsEnabled = true
@@ -504,22 +503,12 @@ struct DashboardContentView: View {
         VStack(alignment: .leading, spacing: 20) {
             WorkspaceLaunchView(open: launch, agents: { select(.agents) }, setup: setup)
             DashboardActivity(mode: .metrics)
-            card {
-                Text("AI provider").font(.system(size: 15, weight: .semibold))
-                HStack {
-                    Text(model.currentProvider.displayName).font(.system(size: 14))
-                    Spacer()
-                    Button("Manage provider") { model.page = "AI & Model" }.dashboardLink()
-                }
-            }
-            DashboardActivity(mode: .overviewList)
+            DashboardActivity(mode: .overviewList, showHistory: { select(.agents) })
         }
     }
 
     private var usagePage: some View {
         VStack(alignment: .leading, spacing: 18) {
-            DashboardActivity(mode: .metrics)
-            DashboardActivity(mode: .usageList)
             HStack {
                 Text("Model usage").font(.headline)
                 Spacer()
@@ -532,41 +521,10 @@ struct DashboardContentView: View {
                 metric("Input tokens", value: tokenText(model.summary.inputTokens), note: meterNote)
                 metric("Output tokens", value: tokenText(model.summary.outputTokens), note: meterNote)
             }
-            usageTrend
-            limitCard
+            UsageTrend(summary: model.summary)
             providerBreakdown
+            limitCard
         }
-    }
-
-    private var usageTrend: some View {
-        card {
-            Text("Daily token usage · last 14 active days").font(.system(size: 14, weight: .semibold))
-            if model.summary.meteredRequests == 0 {
-                Text("Daily token totals appear for providers that report usage.")
-                    .font(.system(size: 11)).foregroundStyle(muted)
-            } else {
-                let days = Array(model.summary.days.suffix(14))
-                let maximum = max(1, days.map { $0.inputTokens + $0.outputTokens }.max() ?? 0)
-                HStack(alignment: .bottom, spacing: 7) {
-                    ForEach(days) { day in
-                        VStack(spacing: 6) {
-                            Spacer(minLength: 0)
-                            RoundedRectangle(cornerRadius: 4)
-                                .fill(blue.opacity(0.85))
-                                .frame(height: chartVisible || reduceMotion ? max(3, CGFloat(day.inputTokens + day.outputTokens) / CGFloat(maximum) * 76) : 3)
-                                .animation(reduceMotion ? nil : .easeOut(duration: 0.35), value: chartVisible)
-                                .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: day.inputTokens + day.outputTokens)
-                            Text(String(day.day.suffix(5)))
-                                .font(Brand.mono(10)).foregroundStyle(muted)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 100)
-                    }
-                }
-            }
-        }
-        .onAppear { chartVisible = true }
-        .onDisappear { chartVisible = false }
     }
 
     private var providerPage: some View {
@@ -780,8 +738,9 @@ struct DashboardContentView: View {
                     HStack {
                         Text(providerName(provider.provider)).font(.system(size: 12, weight: .medium))
                         Spacer()
-                        Text("\(provider.requests) requests").font(.system(size: 11, design: .monospaced)).foregroundStyle(muted)
-                        Text(provider.meteredRequests == 0 ? "— tokens" : "\(format(provider.inputTokens + provider.outputTokens)) tokens")
+                        Text(provider.requests == 1 ? "1 request" : "\(provider.requests) requests")
+                            .font(.system(size: 11, design: .monospaced)).foregroundStyle(muted)
+                        Text(provider.meteredRequests == 0 ? "Tokens unavailable" : "\(format(provider.inputTokens + provider.outputTokens)) tokens")
                             .font(.system(size: 11, design: .monospaced)).foregroundStyle(muted)
                     }.padding(.vertical, 5)
                 }
@@ -791,6 +750,7 @@ struct DashboardContentView: View {
 
     private var meterNote: String {
         if model.summary.requests == 0 { return "No requests yet" }
+        if model.summary.meteredRequests == 0 { return "Not reported by provider" }
         return model.summary.meteredRequests == model.summary.requests ? "Provider-reported" : "Some providers don't report tokens"
     }
 
@@ -802,6 +762,7 @@ struct DashboardContentView: View {
     private func metric(_ title: String, value: String, note: String) -> some View {
         VStack(alignment: .leading, spacing: 9) {
             Text(value).font(Brand.mono(23, .semibold))
+                .lineLimit(1).minimumScaleFactor(0.65)
                 .monospacedDigit()
                 .contentTransition(.numericText())
                 .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: value)

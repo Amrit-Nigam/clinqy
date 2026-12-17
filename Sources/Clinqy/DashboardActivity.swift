@@ -2,11 +2,15 @@ import AppKit
 import Combine
 import SwiftUI
 
-/// The model usage period applies to provider requests. These rows describe the
-/// same recent local task history as Tasks & Recovery, including queued work.
+/// Top-level requests from the local ledger. Each parallel job stays under its parent.
 struct DashboardActivity: View {
-    enum Mode { case metrics, overviewList, usageList }
+    enum Mode { case metrics, overviewList, history }
     let mode: Mode
+    var showHistory: () -> Void = {}
+    @State private var query = ""
+    @State private var filter = CompanionTasks.Filter.all
+    @State private var limit = 12
+    @FocusState private var searching: Bool
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var activity: CompanionTasks.Activity?
@@ -29,7 +33,7 @@ struct DashboardActivity: View {
         switch mode {
         case .metrics: metrics(state)
         case .overviewList: overview(state)
-        case .usageList: tasks(state)
+        case .history: tasks(state)
         }
     }
 
@@ -71,10 +75,11 @@ struct DashboardActivity: View {
             activity = nil
             error = nil
             selection = nil
+            query = ""
             return
         }
         error = TaskStore.shared.storageError
-        activity = error == nil ? CompanionTasks.activity(store: .shared, supervisor: .shared) : nil
+        activity = error == nil ? CompanionTasks.activity(store: .shared, supervisor: .shared, recentLimit: mode == .history ? .max : 3) : nil
     }
 
     private func metrics(_ state: CompanionTasks.Activity) -> some View {
@@ -82,7 +87,7 @@ struct DashboardActivity: View {
             HStack {
                 Text("Task activity")
                 Spacer()
-                Text("Recent on this Mac")
+                Text("On this Mac · grouped by task")
             }
             .font(Brand.mono(11.5, .medium)).foregroundStyle(Brand.soft)
             .help("Recent local tasks and unfinished work. Parallel workers count under their parent task.")
@@ -118,77 +123,153 @@ struct DashboardActivity: View {
         selection = row
     }
 
-    private func summary(_ row: CompanionTasks.Row) -> some View {
-        let status = row.status.isEmpty ? "Running" : row.status
-        let detail = row.total == 0 ? status : "\(status) · \(row.verified) of \(row.total) steps verified"
-        return VStack(alignment: .leading, spacing: 3) {
-            Text(verbatim: row.title).font(.system(size: 14, weight: .semibold)).lineLimit(1)
-            Text(verbatim: detail).font(Brand.mono(11.5)).foregroundStyle(Brand.soft).lineLimit(2)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
     private func overview(_ state: CompanionTasks.Activity) -> some View {
         let rows = state.current.isEmpty ? state.recent : state.current
-        return VStack(spacing: 0) {
-            ForEach(rows.prefix(3)) { row in
-                if row.id != rows.first?.id { Divider().overlay(Brand.line) }
-                Button { open(row) } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: row.background ? "square.stack" : "macwindow")
-                            .frame(width: 22).foregroundStyle(Brand.blue)
-                        summary(row)
-                        Image(systemName: "chevron.right").foregroundStyle(Brand.soft)
-                    }
-                    .padding(.vertical, 11).contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(state.current.isEmpty ? "Recent tasks" : "Current tasks").font(.headline)
+                Spacer()
+                Button("View all", action: showHistory).dashboardLink().accessibilityLabel("View all tasks")
+            }
+            if rows.isEmpty {
+                Text("Start a task from Chats to follow its progress here.")
+                    .font(.callout).foregroundStyle(Brand.soft).padding(.vertical, 10)
+            } else {
+                taskList(Array(rows.prefix(3)))
             }
         }
     }
 
     private func tasks(_ state: CompanionTasks.Activity) -> some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack {
-                Text(state.current.isEmpty && !state.recent.isEmpty ? "Recent tasks" : "Current tasks")
-                    .font(.system(size: 15, weight: .semibold))
-                Spacer()
-                if state.total > 0 {
-                    Button("All tasks") {
-                        if !locked && !Safety.screenLocked { TasksPanel.shared.show() }
-                    }.buttonStyle(.plain).foregroundStyle(Brand.blue)
+        let current = state.current.filter { filter.matches($0, active: true, query: query) }
+        let recent = state.recent.filter { filter.matches($0, active: false, query: query) }
+        let rows = current + recent
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass").foregroundStyle(Brand.soft)
+                TextField("Search task titles, status or ID", text: $query)
+                    .textFieldStyle(.plain).focused($searching)
+                    .onExitCommand { if query.isEmpty { searching = false } else { query = "" } }
+                if !query.isEmpty {
+                    Button { query = ""; searching = true } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.plain).foregroundStyle(Brand.soft).accessibilityLabel("Clear task search")
+                }
+                Button("⌘F") { searching = true }.buttonStyle(.plain).keyboardShortcut("f")
+                    .font(Brand.mono(11)).foregroundStyle(Brand.soft).accessibilityLabel("Find a task")
+                Divider().frame(height: 17)
+                Picker("Task filter", selection: $filter) {
+                    ForEach(CompanionTasks.Filter.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }.labelsHidden().frame(width: 142)
+            }
+            .padding(.horizontal, 12).frame(height: 43)
+            .background(panel)
+            .onChange(of: query) { _, _ in limit = 12 }
+            .onChange(of: filter) { _, _ in limit = 12 }
+            if rows.isEmpty {
+                VStack(spacing: 10) {
+                    Image(systemName: emptySymbol).font(.title2).foregroundStyle(Brand.soft)
+                    Text(emptyTitle).font(.headline)
+                    if !query.isEmpty || filter != .all {
+                        Button("Show all tasks") { query = ""; filter = .all }.dashboardLink()
+                    } else {
+                        Text("Open Chats to start a task. Its progress will appear here.")
+                            .font(.callout).foregroundStyle(Brand.soft)
+                    }
+                }.frame(maxWidth: .infinity).padding(.vertical, 26)
+            } else {
+                HStack {
+                    Text("Task history").font(.headline)
+                    Spacer()
+                    Text("Showing \(min(limit, rows.count)) of \(rows.count)")
+                        .font(Brand.mono(11)).foregroundStyle(Brand.soft)
+                }
+                taskList(Array(rows.prefix(limit)))
+                if rows.count > limit {
+                    Button("Show \(min(12, rows.count - limit)) more") { limit += 12 }
+                        .dashboardLink().frame(maxWidth: .infinity).padding(.vertical, 6)
                 }
             }
-            if state.total == 0 {
-                Text("Start a task from Chats to see its progress and verified steps here.")
-                    .font(.callout).foregroundStyle(Brand.soft)
-            }
-            ForEach(state.current.prefix(5)) { row in task(row) }
-            if !state.recent.isEmpty && !state.current.isEmpty {
-                Divider().overlay(Brand.line)
-                Text("Recent tasks").font(.system(size: 15, weight: .semibold))
-            }
-            ForEach(state.recent) { row in task(row) }
         }
-        .padding(16).frame(maxWidth: .infinity, alignment: .leading).background(panel)
     }
 
-    private func task(_ row: CompanionTasks.Row) -> some View {
-        VStack(spacing: 9) {
-            HStack {
-                summary(row)
-                Button("Open") { open(row) }.buttonStyle(.plain).foregroundStyle(Brand.blue)
-                    .accessibilityLabel("Open " + row.title)
-            }
-            if row.total > 0 {
-                HStack(spacing: 6) {
-                    ForEach(0..<row.total, id: \.self) { index in
-                        RoundedRectangle(cornerRadius: 1)
-                            .fill(index < row.verified ? (row.phase == .verified ? Brand.green : Brand.blue) : Brand.line)
-                    }
-                }
-                .frame(height: 5).accessibilityHidden(true)
-            }
+    private var emptySymbol: String {
+        query.isEmpty ? (filter == .review ? "checkmark.circle" : "tray") : "magnifyingglass"
+    }
+
+    private var emptyTitle: String {
+        if !query.isEmpty { return "No matching tasks" }
+        switch filter {
+        case .all: return "No tasks yet"
+        case .review: return "Nothing needs review"
+        case .active: return "No active tasks"
+        case .completed: return "No completed tasks yet"
         }
+    }
+
+    private func taskList(_ rows: [CompanionTasks.Row]) -> some View {
+        LazyVStack(spacing: 0) {
+            ForEach(rows) { row in
+                if row.id != rows.first?.id { Divider().overlay(Brand.line).padding(.leading, 48) }
+                DashboardTaskRow(row: row, expanded: mode == .history) { open(row) }
+            }
+        }.background(panel)
+    }
+}
+
+private struct DashboardTaskRow: View {
+    let row: CompanionTasks.Row
+    let expanded: Bool
+    let open: () -> Void
+    @State private var hovered = false
+
+    private var symbol: (String, Color) {
+        switch row.phase {
+        case .verified: return ("checkmark.seal.fill", Brand.green)
+        case .finished: return ("checkmark.circle", Brand.green)
+        case .stopped: return ("stop.circle", Brand.soft)
+        case .failed: return ("xmark.circle", .red)
+        case .attention, .unverified: return ("exclamationmark.circle", .orange)
+        case .waiting: return ("questionmark.bubble", .orange)
+        case .paused: return ("pause.circle", Brand.soft)
+        case .queued: return ("clock", Brand.soft)
+        case .takenOver: return ("hand.raised", Brand.blue)
+        case .running: return ("waveform", Brand.blue)
+        }
+    }
+
+    var body: some View {
+        Button(action: open) {
+            HStack(spacing: 12) {
+                Image(systemName: symbol.0).font(.system(size: 16))
+                    .foregroundStyle(symbol.1).frame(width: 22).accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(verbatim: row.title).font(.system(size: 13.5, weight: .medium))
+                        .lineLimit(expanded ? 2 : 1)
+                    Text(verbatim: detail).font(.system(size: 12)).foregroundStyle(Brand.soft).lineLimit(2)
+                    if expanded && row.total > 0 {
+                        ProgressView(value: Double(row.verified), total: Double(row.total))
+                            .tint(row.phase == .verified ? Brand.green : Brand.blue).controlSize(.small)
+                            .frame(maxWidth: 240).accessibilityHidden(true)
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+                TimelineView(.periodic(from: row.updatedAt, by: 60)) { context in
+                    Text(context.date.timeIntervalSince(row.updatedAt) < 60 ? "Just now" :
+                        row.updatedAt.formatted(.relative(presentation: .named, unitsStyle: .abbreviated)))
+                }
+                .font(.caption).foregroundStyle(Brand.soft)
+                .lineLimit(1).frame(maxWidth: 104, alignment: .trailing)
+                Image(systemName: "chevron.right").font(.caption).foregroundStyle(hovered ? Brand.blue : Brand.soft)
+            }
+            .padding(.horizontal, 14).padding(.vertical, 10).contentShape(Rectangle())
+            .background(hovered ? Brand.blue.opacity(0.08) : .clear, in: RoundedRectangle(cornerRadius: 7))
+        }.buttonStyle(.plain).onHover { hovered = $0 }
+            .help(row.title + " · " + row.updatedAt.formatted())
+    }
+
+    private var detail: String {
+        var parts = [row.status.isEmpty ? "Running" : row.status]
+        if expanded { parts.append(row.background ? "Background" : "Foreground") }
+        if row.total > 0 { parts.append("\(row.verified) of \(row.total) verified") }
+        return parts.joined(separator: " · ")
     }
 }
