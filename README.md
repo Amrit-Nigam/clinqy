@@ -20,7 +20,7 @@ Download, paste one prompt into your coding agent, done. It needs macOS 14 or la
 
 **1. Download** **[`Clinqy.dmg`](https://clinqy.vercel.app/api/mac-download)**, open it and drag Clinqy into Applications. Clinqy isn't notarized by Apple yet, so the first time you open it macOS blocks it: open **System Settings → Privacy & Security**, scroll down and click **Open Anyway**. (You can skip this step: the prompt installs Clinqy too, and then macOS doesn't block it.)
 
-**2. Paste this into your coding agent** (Claude Code, Codex, agy, Cursor, Gemini CLI or Windsurf). There's nothing to fill in. It uses the AI you already have, in this order: Claude Code, then Codex, then agy, then an API key. It asks for Clinqy's permissions, adds the browser extension (Clinqy loads it into your browser itself), connects the agent you pasted it into, and checks everything. Want a particular AI? Change the first line to `claude cli`, `codex cli`, `agy cli`, `ollama qwen3-vl` or `anthropic api key` (or `openai`, `gemini`, `openrouter`).
+**2. Paste this into your coding agent** (Claude Code, Codex, agy, Cursor, Gemini CLI or Windsurf). There's nothing to fill in. It uses the AI you already have, in this order: signed-in Claude Code, then signed-in Codex, then agy, then an API key. It asks for Clinqy's permissions, adds the browser extension (Clinqy loads it into your browser itself), connects the agent you pasted it into, and checks everything. Want a particular AI? Change the first line to `claude cli`, `codex cli`, `agy cli`, `ollama qwen3-vl` or `anthropic api key` (or `openai`, `gemini`, `openrouter`).
 
 ````text
 Model: auto
@@ -77,21 +77,219 @@ While a task runs, Clinqy uses an IOKit `PreventUserIdleSystemSleep` assertion t
 
 Mac releases use `MAC_VERSION` as the version source. `./make-dmg.sh` builds `dist/Clinqy.dmg` and a portable SHA-256 file; `./scripts/verify-mac-release.sh` checks the signed bundle and bundled extension. After committing and pushing release sources, maintainers run `./scripts/stage-mac-release.sh` on the signing Mac to upload a draft using the existing certificate. Merging into `main` runs Mac checks; only a successful main-branch check can publish a staged draft whose Mac sources match the merged commit. Windows stays the repository's latest release. The website, README and setup prompt use a stable Mac download endpoint that selects published Mac releases, so drafts and merge-time publishing do not break download links. No signing private key is uploaded to CI. Windows download buttons and setup commands resolve the latest published `windows-v` ZIP and installer independently; the site displays each platform’s published version. On Windows 0.3.1+, `clinqy update` upgrades in place. Windows 0.3.0 and older should reinstall the latest ZIP, keeping their data.
 
+## Menu bar companion in the Mac preview
+
+Open a local [preview build](#build--run) and choose **Open preview**. It uses your existing chats and settings. If enabled, Telegram and scheduled tasks can start. Click the eyes to open Clinqy. Right-click for the classic menu. The pin puts a draggable face on the desktop. Right-click the floating face to hide it.
+
+- **Ask** opens a new chat for a text reply. **Task** can change apps and files. Check the provider and mode before pressing Return. Use Shift-Return for a new line. Choose **Chats** with text in the composer to move it to a new chat for review without sending.
+- **Plan a Japan trip** fills in a task for you to review. Sending it asks the agent to create a note. **Explore a codebase** reads a local JavaScript or TypeScript folder with a `package.json`. It checks scripts, a likely entry file and nearby imports without running the project or sending files to a model.
+- The panel shows up to four open tasks. Use **Tasks** for the full list and recovery. Pause, take over, hand back or stop a task when those controls are available. A separate red stop button appears during foreground control.
+- The shield opens permissions setup. Follow the guide in System Settings. If Clinqy is missing, use **Show in Finder** or drag the app into a pane that accepts it. macOS requires you to approve access.
+
+Local previews enable the eyes by default. Set `CLINQY_COMPANION=0` at launch for the classic menu, or `CLINQY_COMPANION=1` to opt in on a regular build. To keep the eyes enabled across launches, run `defaults write com.amritnigam.clinqy clinqy.companion.enabled -bool true` with Clinqy closed. The environment setting takes precedence. For a local check with isolated fixture data and no model requests, run `bash tests/companion-center.sh` on an unlocked Mac. Add `--menu` to briefly open both panel sizes and check their placement. Append an output directory to keep the three rendered screenshots.
+
+## Dashboard and playback mode
+
+Right-click the eyes and choose **Dashboard**. The sidebar opens Chats, Agents, Projects, Skills, Automations, Memory, Connections and Settings. The tabs under Dashboard show Overview, Usage, AI & Model, Background and Shortcuts. Choose **Settings → On launch** to change the starting view.
+
+Right-click the eyes and choose **Playback Mode**, or use **Dashboard → Settings → Playback mode**. **Automatic** listens for macOS video playback signals about once a second. It hides the cursor companion, floating face and notch, ends Live window sharing and pauses Mac screenshots, Read from Screen and background screen previews. It also prevents new virtual displays. After about 12 seconds without a playback signal, Clinqy restores the previous overlay preferences. Start Live sharing again manually when needed.
+
+Detection uses display sleep requests and, on supported Macs, the audio output activity flag for the Prime Video and TV apps. It reads no page titles, URLs, screen pixels or audio samples. Any player that sends a recognized signal can trigger it, including a video in another tab. Some players send no signal or keep it active while paused. Choose **Always On** before pressing Play if a player requires it, or **Off** to disable detection and resume screen tools. The choice persists across launches. An existing manual pause stays on after upgrading until you choose Automatic.
+
+Chat, schedules and browser automation can still run. If playback fails, try **Always On**, reload the player and press Play again. If needed, quit Clinqy and stop other screen sharing or recording.
+
+Run `bash tests/dashboard.sh` and `bash tests/playback.sh` for isolated checks. With other video players paused, `bash tests/playback.sh --system` also exercises the macOS signal with a temporary display sleep assertion.
+
+For live checks of an installed build, see the [Mac dashboard QA notes](implementation-notes/mac-dashboard-qa.md).
+
+## Live Companion on Mac
+
+Open **Live Companion** from the dashboard, sidebar or menu bar. In Chats & Agents, press **⇧⌘L**. You can also type `/live` in the command bar. Text after `/live` fills the composer for review. Choose **Dashboard → AI & Model** to see which terminal accounts are signed in, recheck after signing in, or pick an API provider.
+
+- **Local commands** include `open Safari`, `open Notes`, `scroll down`, `scroll up`, `next tab`, `previous tab`, `go back` and `zoom in`. Tab, zoom and history shortcuts require a supported browser. Exact commands also work in the normal foreground task runner when there is no selection, attachment, follow-up or plan to review. A delivery receipt for navigation means Clinqy sent the command. Check the browser for the result.
+- **Ask a question** by typing or tapping the mic. Live reuses one conversation with the selected Claude Code, Codex app-server or API provider. Use a vision-capable model for images. The mic in this mode uses Clinqy’s existing speech recognition.
+- **Share a window** by focusing the target and choosing **Share**. Clinqy checks that window about twice a second locally. A question includes an image of the window, which can contain sensitive material. End sharing before opening private information. Changing the focused window ends the session. Accessibility and Screen Recording permissions are required.
+- **Review a suggestion** before an AI action runs. Click suggestions must match a supported, named Accessibility control. Clinqy checks the pixels, control identity and window again when you approve. For other tasks use the usual command bar.
+- **OpenAI Realtime** in the Live menu requires a separate OpenAI API key and uses API billing. Select it explicitly, then choose whether to share a window and turn on the mic. The microphone streams audio for up to 90 seconds. Shared images are sent on questions, with changed frames during speech limited to one per second and a final update at the turn boundary. Speak again to interrupt. Replies appear as text.
+- **Stop** or Escape ends the conversation, microphone and sharing. Closing Live, locking the Mac or starting a main task also ends the session.
+
+Live displays local dispatch time or first reply latency. In ordinary run timings, `first_action` is elapsed time to starting the first action and `local_command` is time in the local dispatcher, in milliseconds. These measure different parts of the interaction.
+
+## Chats and agents on Mac
+
+Open **Clinqy → Chats & Agents…** or hover under the camera cutout and click **Workspace**. On displays without a cutout, the compact control sits below the menu bar. Turn it off with **Clinqy → Preferences → Interactive Notch**. The usual ⌃⌥ command bar remains available.
+
+From **Dashboard → Overview**, open Today, Chats, Talk or local examples. **On launch** selects the first window after setup. The default is Dashboard. Choose **Menu bar only** for a quiet launch. Reopening Clinqy from Finder still brings up Dashboard with that setting.
+
+**Today** (⌘1 or `/today`) groups pending decisions, replies, active work, the next 24 hours of schedules, drafts and task results. Use ⌘2 to return to chats. Optional routine suggestions look locally for the same successful Ask or Draft request on at least two days in the last month, within an agent’s latest 200 messages. They skip attachments and known scheduled runs. Review the time and prompt before saving. You can disable suggestions in Today’s menu.
+
+Choose **Plan my day…** to combine items from the Daily brief, due Saved reminders, upcoming schedules and draft excerpts. Choose items and put them in your preferred order. **Copy checklist** works locally. **Open Ask draft** opens a fresh chat with the selected items for review. If an item changes before export, Clinqy asks you to review the list again.
+
+In **Today → Daily brief → Set up**, choose individual calendars and reminder lists and a local start hour. This feature is off by default. macOS asks for full access to the selected service. The brief only reads events and reminders. It checks for overlapping timed events, the next meeting, a free block between 9 am and 6 pm and incomplete reminders due today or in the previous seven days. All-day events and events marked free or declined are excluded. The notch can show a count without titles. Snooze an idea for an hour, hide it for the day, or open a suggested request in a new chat. Check the draft before sending. Calendar and reminder data only goes to a model if you send that draft. Turn off the brief in **Sources**. To revoke system access, use System Settings → Privacy & Security.
+
+**Saved** (⌘3, `/saved`, or the bookmark in Today) keeps personal text copies on this Mac. Type `/note some text` in the command bar for a local editor, or right-click a chat message and choose **Save for later**. Search, pin, edit or mark a copy done. Open it in a fresh Ask or Draft chat as a quote and add your own request. Nothing goes to a model until you send. Clearing a chat leaves saved copies intact.
+
+In **Saved → Templates**, start with a project update, study question or comparison. You can also write a note such as `Compare {{first option}} with {{second option}} for {{goal}}`. Save it, then choose **Use in a new chat → Use as template…**. Fill the fields, check the complete request and open it as a new unsent Ask, Draft or Draw chat. The original note keeps its placeholders.
+
+Choose **Remind me** in the local note editor for a follow-up. Due and overdue notes appear in Today, where you can open, snooze or complete them. With Clinqy notifications and macOS permission enabled, up to 48 upcoming reminders have generic banners. The notification contains no note text. A Telegram `/note` cannot set a reminder. Marking a note done clears its reminder.
+
+**Agent notes** are separate. Click the note icon next to a chat name to review suggested notes or edit what’s included with future requests, including schedules. Suggestions require review and **Save notes**. **Clear messages** removes the transcript and pending suggestions from that chat. It leaves saved notes, documents, drafts and task history in place.
+
+Type `/notch` in the command bar or press ⌘J in the workspace to focus quick chat. If the notch is disabled, the workspace opens. Adding text after `/notch` creates a new unsent Ask draft. In the notch, click to type, change agent or mode, or dictate a draft. **Last reply** reveals an answer with copy and playback controls. Choose a follow-up to fill an empty draft for review. Hovering leaves draft text and the last reply hidden. Click the chevron or press Escape to collapse.
+
+- **New agent** creates a named conversation with instructions, editable notes, a folder and a draft. Select an agent to continue its work, or type `@Scout: summarize the report` in the command bar for a uniquely named Scout. The agent uses recent conversation context and can recall older messages from its own chat. Common Mac settings, the user profile and personal facts are shared.
+- Drop local files into the chat or onto the notch. Click a file to preview it beside the conversation, or in place of the chat in a narrow window. Use **Chat options → Open agent folder** to see saved documents. The agent receives the folder as its default destination. Verified output files appear with its reply.
+- Chats default to background work. Select **Foreground** for on-screen guidance such as “Highlight the search field and draw an arrow to the filter button.” Reload the updated Clinqy extension for browser annotations. Labels follow visible page elements and supported native Accessibility targets. Screenshot-only marks clear when scrolling makes their positions unreliable.
+- A conversation owns one active task. Send a follow-up to steer that task, answer questions on its card, or stop it. Browser jobs can run concurrently in the existing pool. The Mac controller handles one native task at a time. Ask for a recurring task in a chat and manage it from **Clinqy → Schedules**. Its results return to that agent. Remove an agent’s schedules before archiving or deleting it. Interrupted tasks require review in **Tasks & Recovery**.
+- Search messages and attachment names with ⌘F. Move between matching messages with ⌘G and ⇧⌘G. **Save transcript…** in Chat options exports visible messages and attachment names without unsent drafts or agent settings. Right-click a conversation to pin, archive or mark it unread. The chat database lives in `~/Library/Application Support/Clinqy/Agents/chats.sqlite`. Chat tasks stay out of automatic Telegram mirroring and command-bar replay. Deleting a chat leaves documents, task recovery records and logs in place.
+
+Press ⌘K in the workspace or type `/find studio` in the command bar to search across local chats, Saved, schedules and the 250 most recently updated loaded task records. Choose a result with ↑ ↓ and Return. This opens the original record for review. Use the **Shortcuts** tab to browse tools or type a feature such as `OCR`, `Slack`, `plan my day` or `dictation` to jump to it. Drafts, private edit versions and agent notes stay out of search.
+
+In the command bar, type `@` to pick an agent or `/` to see shortcuts. Use ↑ and ↓ to navigate, Tab to complete and Return to choose. With text selected, use Explain, Rewrite or Save to open a copy for review. Finder selections of up to five files offer summary and action-item prompts. For example, `/ask explain this release note` or `/draft thank the organizers` opens an unsent message. `/schedule` opens a review sheet. The workspace also has `/chats`, `/voice`, `/connections` and `/telegram` shortcuts. An addressed message sends just the text after the colon to its named agent. If the chat already has a draft, an attachment or work in progress, the request stays in **Drafts** for review. A new agent can start with an editable Researcher, Writer, Tutor, Planner, Organizer or Visual tutor template.
+
+While a task runs, open its details in the chat to see the verified checklist and action evidence. Supported tasks offer Pause and Take over. Use Hand back to let Clinqy observe again before continuing. **Tasks & Recovery** filters recent work by state and searches requests, results and output paths.
+
+### Choosing how to work
+
+Choose a mode in the chat composer. **Ask** answers questions and **Draft** writes a copy you can review. Both use the configured model with conversation text and any explicit attachments. Clinqy bypasses desktop control, browser automation and scheduling for those turns. Attach up to five local UTF-8 documents, PDFs (up to 300 pages) or still images with readable text. The reader accepts up to 8 MB per file and 3 MB of extracted UTF-8 text per file. It scans all available text locally and selects up to 40,000 characters of passages across the files, prioritizing your question. On-device text recognition covers still images and up to 12 PDF pages without a text layer per request. Expand the sources under a reply to see the pages or sections included, missing text and OCR coverage. **Attach for follow-up** checks the original file for changes before adding it again. For new replies, click a citation such as `[D1 page 7]` or choose **Read excerpts**. Clinqy reopens the local file, checks the file and passage hashes and shows the selected passages. A matching location does not establish that the claim is correct. Locations outside the supplied material are marked **Not included**. Ask and Draft are unavailable with the Antigravity CLI because that transport cannot disable its own tools.
+
+Choose **Preview** beside Ask, Draft or Draw to inspect the selected excerpts and instructions. You can exclude earlier messages and agent details independently for this request. Sending the preview uses that text snapshot. Changes to the composer, provider or model require a fresh preview. The request and reply still appear in your chat. Text-only features require tools to be disabled. Codex requires app-server and never falls back to exec for these requests. Antigravity CLI is unavailable in text-only modes.
+
+Use **Background** or **Foreground** when you want Clinqy to act. Each conversation remembers its mode. Suggestions below a reply fill the composer for review. Right-click a message to reuse or quote it. **Edit a copy** opens a separate local editor with Copy and Save As.
+
+Choose **Chat options → Reply preferences** or right-click an answer. Pick length, tone, structure and language, including Hinglish. The example is local. **Show instructions** previews what the model will receive. Save for this chat or make the style the starting point for new chats, including branches. Existing chats keep their settings. In **Preview**, clear the agent details option to omit the style for one turn.
+
+Use the book button on a text reply or right-click **Open in Reader…**. Filter by section, switch sections with ⌘[ and ⌘], or adjust the text size. You can listen to one section, copy it, save it for later, or quote it in a new Ask draft. Returning to chat keeps the original message intact.
+
+### Continuing from an earlier message
+
+Right-click a request and choose **Edit in new chat…**, or right-click a reply and choose **Branch from here…**. Start with that message and optionally include earlier messages, up to 18 total. Check the preview, edit the draft and choose Ask, Draft or Draw. Creating the branch sends nothing. The original conversation and draft stay intact. The new chat has a separate folder. Its history excludes attachment references, source controls, task IDs, agent notes, settings and local edit versions. Text you include can itself mention personal details or filenames.
+
+Replies support formatted headings, quotes, tables and fenced code. **Copy table** copies every row as tab-separated text and prefixes possible formulas with an apostrophe. **Wrap** fits long code lines to the window without changing what **Copy code** copies.
+
+### Drawings and local edits
+
+Choose **Draw** in the composer or type `/draw` in the command bar. **Try a cube** opens an interactive example entirely on your Mac. For a model-generated drawing try “Show a triangular pyramid in 3D” or “Compare the last three weeks of sales in this table.” Draw supports ordered steps, bar charts and rotatable 3D schematics made of points and links. Click a part or use the arrows to inspect it. Expand the drawing for a closer look, copy its outline, or export the current view as a PNG. Drawings reopen from the chat.
+
+Draw uses the same text-only provider restrictions as Ask. Clinqy renders validated data locally and rejects malformed drawings. The model can still make mistakes with labels, geometry and numbers. Verify important quantities against your original sources.
+
+Open the examples from Setup or an empty chat to explore a cube, chart, step-by-step explanation and sample draft without contacting a model. **Play walkthrough** narrates an expanded drawing and highlights each part in sequence. Opening an example in Draw or Draft prepares an editable prompt for you to send.
+
+For a chart, set a reference bar and choose another bar to see the difference. For a 3D model, switch between preset views, drag to rotate or jump to a connected point. Expand the drawing to listen to just the selected item.
+
+Select text in an app and open the command bar for **Quick edit**. Edit the copy by hand or choose a style and click **Suggest** to send the edited text to the displayed text provider. Copy either version, or click **Replace selection** if Clinqy could verify the field. Replacement checks the app, window, focused field, selected range and full text again. It makes a single plain-text edit without simulating Paste or Return. Check the source if the app cannot confirm the change. Direct replacement is unavailable during Dry run. Closing the panel discards the edit.
+
+Click the pencil by a reply to edit a copy, compare it with the original or preview the formatting. **Changes** marks removals with strikethroughs and additions with underlines. Enable **Show spacing** to inspect whitespace edits. **Keep version** (⌘S) saves up to eight local edits per message. At the limit, review the prompt before replacing the oldest edit, or cancel and export the new text. Reopen the pencil to pick or delete a version. Original messages remain in conversation context and transcript exports. Kept versions stay out of both and are removed when you clear the messages. **Save as** writes a separate plain-text file, Markdown file or note in Today → Saved.
+
+### Read from Screen
+
+Choose **Read from Screen…** from the menu bar or type `/snip` in the command bar. An optional question can follow the shortcut. With Screen Recording access, drag over a block of text on one display. Press Escape or right-click to cancel. Clinqy reads the chosen area with on-device text recognition and keeps the image in memory only.
+
+Check recognition errors and remove private details in the editor. Credential masking catches some common formats and can miss others. Use the speaker to read the text aloud on your Mac. **Copy** puts edited text on the clipboard and **Save for later…** (⌘S) opens the local note editor. Explain, Translate, Rewrite and Draw open unsent drafts with the edited text quoted. The selected provider only receives the text if you send that draft.
+
+### Guide on Mac
+
+Choose **Guide me** or type `/guide How do I export this?`. Bring the target app forward, then choose **Inspect front window**. The guide uses Accessibility to find labeled controls. Filter them and choose a row to highlight it locally without clicking, typing or sending a screenshot.
+
+For a walkthrough, review the list before asking for a step. The selected provider receives your goal, the app name, earlier steps and all the listed control labels, including any labels hidden by the search filter. After each step, inspect the window again before asking for another. Closing Guide clears this session. Some apps and custom controls lack usable Accessibility labels.
+
+### Voice and playback
+
+Choose **Voice → Open Talk** or type `/talk` for spoken questions without Mac actions. Choose **Type instead** or enter `/talk your question` to review a typed question and hear the answer. Clinqy transcribes on this Mac, lets you edit the question, and sends text plus up to four recent exchanges to the selected provider. The reply plays aloud. This conversation stays separate from chat history. Switching views clears it. Use the bookmark to save a reply in **Today → Saved**.
+
+Opt in to **Hands-free** for up to six questions at a time. Each transcript has a three-second countdown. Choose **Hold & edit** to pause automatic sending or say “stop” while listening. Recording stops on silence or after a minute. Losing window focus, locking the Mac or switching away stops listening and automatic follow-ups. A request already sent may still be processed by the provider.
+
+While a reply plays, use the previous and next sentence controls to revisit a detail or skip ahead. The first back press on sentence one restarts the reply. Longer replies show the sentence count alongside the progress bar.
+
+The chat microphone adds words to the current draft. Review it and press ⌘Return to send. Use a reply’s speaker button for manual playback. **Voice** in the sidebar offers a preview, macOS voices, playback speed, captions and an optional follow-up microphone. Starting the microphone interrupts playback.
+
+Under **Playback**, choose **Match the reply language** to detect the primary language locally. Pick a preferred macOS voice per language and preview it before use. You can also choose a single fixed voice. Short or mixed-language replies may use your speech input language or system locale. The Speech input menu lists additional locales supported by the Mac. Recognition availability varies with macOS and the speech models installed.
+
+Try **Test microphone** to preview your words without sending a command. Use **Custom words** to teach a spelling, optionally add an exact mishearing, and check it in a sample sentence. The Mac requires a supported on-device speech model. A microphone interruption can open a local review of partial words.
+
+Hold **fn+Control** to dictate into the selected text field, or tap once to start and again to finish. Clinqy checks the app, window, field, selection and text before inserting directly through Accessibility. If the target changes, the app refuses the insertion or the result is uncertain, review the text locally. Check the destination before copying an unconfirmed insertion. Turn on **Always review before copying** to skip direct insertion.
+
+**Speak replies** is off initially. When enabled, a successful live voice request on the main assistant can play a short answer. Scheduled requests, Telegram tasks, separate browser jobs and private service results stay silent. People nearby may hear your reply. Set `FOLLOW_UP=off` to disable follow-up listening across settings.
+
+### Schedules on Mac
+
+Open **Schedules → New schedule** or use **Schedule a task…** from a chat. To schedule a previous request, Control-click the message and choose **Schedule this request…**. This opens the request text for review. Choose the agent, first run, time zone, repeat pattern, missed-run policy and optional end time. Check the preview before saving. Weekly schedules repeat on the weekday of the first run.
+
+Agent schedules use the agent’s name, preferences and saved notes on every run. **Ask** and **Draft** write text in the chat. They start with the saved request and use recent messages only if you turn on **Include recent chat messages**. **Background task** uses supported app and browser tools and stays in the background. Review any permission requests in Clinqy.
+
+Use **Upcoming** to check the next run, edit the schedule or pause it. Resuming skips occurrences from the pause. Use **Run now** for an extra run. If an automatic run is due soon or just queued, Clinqy asks you to confirm the extra copy. Manage already queued work in **Tasks & Recovery**.
+
+Clinqy starts scheduled work while it’s open and the assigned agent and required task slot are free. **Catch up once after wake or relaunch** combines missed occurrences into one run. **Skip when more than two hours late** runs only if an occurrence was due within the last two hours.
+
+**Recent runs** shows statuses and results, including one-off runs. After a restart, review previously queued work in **Tasks & Recovery**. If a scheduled workflow already recorded activity, Clinqy blocks replay. Check what already happened before starting a new task.
+
+### Connections on Mac
+
+Open **Connections** from the sidebar or menu bar. Give each account a label such as Work or Personal, then enter its token in the secure field. Use **Replace token** for an existing account. Credentials are stored in macOS Keychain. New accounts start with **Read only**. Slack and Notion also offer **Read and write** with per-request review. Google stays read-only. Accounts saved before this control was added keep their previous capabilities.
+
+Choose **Paused** on an account or **Pause** on a server to block new direct requests while keeping credentials. Changing access invalidates pending approvals. Requests already sent may finish. These controls apply to direct calls only. Browser and desktop automation have their own permissions. **Try a read request** opens an unsent chat. For MCP, **Inspect tools** lets you explicitly request the server’s tool list without running any of its tools.
+
+| Service | Supported operations |
+| --- | --- |
+| Slack | List channels, read recent messages and post plain text |
+| Notion | Search accessible pages, read blocks and append a paragraph |
+| Google Workspace | Search Gmail, read plain-text mail, list Drive files and read Sheets ranges |
+| Custom MCP | Discover and call tools on a Streamable HTTP server using HTTPS or HTTP on a loopback IP, with an optional bearer token |
+
+Google uses a manually supplied OAuth access token with the appropriate read scopes. Replace it when it expires. Custom MCP currently supports HTTP transport. Clinqy can also act as an MCP server for coding agents as described below.
+
+Start a local Mac request such as “Use my Work Slack connection to list channels.” Review the destination and arguments on your Mac before allowing a request. Results can enter the selected model's context and the saved conversation. Direct connections are unavailable in unattended schedules, externally controlled tasks, mirrored runs and Telegram requests. If a write has an uncertain outcome, check the service before trying again.
+
+Run `bash tests/workspace.sh` and `bash tests/connections.sh` for local storage, routing and mock API checks. Use `bash tests/desktop-launch.sh` to check desktop ownership and command routing against a disposable bundle. Use `bash tests/connections.sh --loopback` to test MCP session setup, streaming and teardown against a temporary local server. `node tests/extension-annotations.mjs --live` also exercises scrolling in a disposable headless Chrome profile.
+
 ## Telegram tasks and attachments (Mac)
 
-Open **Telegram…** from Clinqy's menu to connect your bot and pair your private chat. Send a photo or file with a caption such as “send this image to Onik on WhatsApp” or “summarize this PDF”. Clinqy downloads the attachment to your Mac and gives the task its exact local path.
+In a paired private chat, reply to a running task or use its ID from `/status`. `/live ID` switches that task to a compact text card with controls and pauses automatic attachments. `/watch ID` sends progress changes at most once per minute. Use `/live off ID` or `/watch off ID` to revert. These commands describe the Telegram task only. They never activate the Mac microphone or window sharing.
 
-Choose **Normal** (uses the Mac's screen and input) or **Background** (isolated browser tabs and supported file tools) before each new task. Say “use normal mode Clinqy”, `foreground: …`, or `background: …` to choose in the request. The mode-choice message becomes one status card that updates in place and shows the final outcome. Background browser tasks use the same concurrent queue as the Mac UI; desktop work has its own slot.
+Enable **Telegram → Workspace drafts** for the current session to use `/agent Design: Prepare a project update` or `/schedule tomorrow at 9am | Review my calendar`. Review the agent draft or save the proposed schedule on the unlocked Mac before it can run.
 
-You can send files first, then an instruction, or reply to an earlier attachment. Album files stay together. New messages start separate requests; reply to a task's status message to add instructions or files to that task. `/new <task>` always creates a separate request. A new application link is never silently appended to another application.
 
-Each file must fit Telegram's 20 MB download limit. Failed or missing attachments prevent execution without blocking the next queued task. Downloaded files stay in `~/Library/Application Support/Clinqy/Telegram/` for follow-ups. `/runs` (also `/tasks`) lists this chat's tasks; `/task <id>` selects one. `/status`, `/result`, `/screenshot` and `/stop` accept a task ID. `/stop` stops only the selected Telegram task; `/stop all` clears Telegram tasks and pending choices without stopping unrelated Mac work.
+Open **Telegram…** from Clinqy's menu and choose **Set up…** to connect your bot and pair your private chat. Clinqy verifies the bot before saving its token. Pairing codes expire after ten minutes or five failed attempts. You can revoke a code on the Mac. Pairing another chat stops current Telegram tasks and revokes Work access.
 
-Questions have task-specific reply buttons that expire after answering. Reply to the question itself when several tasks need input. Passwords and codes stay on the Mac. Asking “how can I do it?” keeps the task paused. **Open task on Mac** or `/open` reveals its pinned tab/window; solve a CAPTCHA yourself there, then reply when done.
+The Mac setup defaults to showing Telegram tasks with automatic screenshots off. Existing configurations retain their preferences. In **Tasks & files → What appears on your phone**, choose which runs to show (`TELEGRAM_RUNS=telegram` or `all`), whether to include automatic screenshots (`TELEGRAM_AUTO_SCREENSHOTS=0` or `1`), and whether to return files created by Telegram tasks (`TELEGRAM_TASK_DOCUMENTS=1` by default, `0` to disable). Automatic image attachments also require automatic screenshots. Explicit screenshot requests and approved Work files use their own controls. Automatic task media is withheld while the Mac is locked or after an interruption.
 
-`/status` or “how far along?” shows the selected task's mode, stage and completed steps. Automatic progress edits the existing card rather than posting new messages. `/screenshot` captures only the task's pinned tab/window, without selecting unrelated windows, and pauses during private input. Images are sent on request; completion sends no automatic photo or image-error message. Attached images reach the model as actual visual input. For requested page images, Clinqy discovers article sources and sends actual photos; blocked downloads can use a crop of the fully visible image in the owned task tab. Media requests require acknowledged photo delivery before reporting success. Grouped browser work uses one parent card, with child questions routed to the correct task and detailed results available on demand.
+Three access modes are available.
 
-`/result` or “what did you fill?” shows the full output, including every form field, warnings and links; long output spans message chunks. Form submission still requires a review of the actual answers with **Submit** or **Edit**. Changed answers or another form require a new review. Completion distinguishes filling from submission and avoids repeating an automatically generated result card. Follow-ups such as “change the location to Pune” retain the previous task's output as context for 30 minutes. Saved text outcomes remain available after restarting.
+- **Paused** stops new remote work. Messages from the pause are skipped on resume.
+- **Files only** allows searches in the Work folder and one-time document approvals. Mac task commands, mirroring and screenshots are off.
+- **Tasks & files** adds Mac task control, text replies and task outputs. Work limits the dedicated `/file` search. Mac tasks can use apps and return the files they create according to your sharing settings.
+
+Changing access modes stops Telegram tasks and clears pending approvals. Uploads already started may still arrive.
+
+Telegram tasks keep their own recovery records. Command-bar corrections, automatic memory learning and shared profile updates exclude Telegram task replies. Mac automation can still use previously saved memory and profile data. Use `/note` to save text explicitly.
+
+If the Mac is awake but locked, foreground tasks wait for explicit review after unlock. Text-only replies and approved Work retrieval can run while the screen is locked. Screenshot requests require the Mac to be unlocked.
+
+Choose a dedicated folder without sensitive documents as **Work** and try the local search preview. In Telegram, search by name, type or recency with `/file Project Brief.pdf`, `/file pdf` or `/file latest project brief`. Matching filenames, sizes and modification dates appear in your paired chat. Choose a match, review the version and tap **Send once** within two minutes. Tap **Cancel** to clear the preview or send `/stop` in **Files only**. Anyone with access to your paired account can request and approve Work uploads. Telegram stores the messages and copies you send.
+
+Clinqy searches up to three levels below Work for local PDF, text, Markdown, RTF, CSV, DOCX, XLSX, PPTX, PNG and JPEG files. It skips hidden items, links, cloud placeholders, dotted subfolders, other volumes, empty files and files over 20 MB. Clinqy keeps the previewed bytes in memory and rechecks the file before uploading. Changed files need a fresh preview. The transfer history shows the SHA-256 digest and Telegram’s message ID when available. A message ID confirms Telegram accepted the upload. If a previous upload of those bytes is unconfirmed, the new preview prompts you to check the chat before sending another copy. Work retrieval requires an awake Mac, Clinqy running and the chosen folder available.
+
+In **Tasks & files**, send a photo or file with your instruction as the caption, such as “send this image to Onik on WhatsApp” or “summarize this PDF.” You can also send files first and follow with an instruction, or reply to an earlier attachment. Reply to a forwarded attachment with your own instruction. A forwarded message by itself stays in the chat. Album files stay together.
+
+Send `/note book the studio for Friday` as a direct text message in **Tasks & files** to save a local copy in **Today → Saved**. The bot confirms the save without starting a task or calling a model. Use the Mac to review, edit or delete saved notes. Telegram retains your chat message.
+
+Use `/ask`, `/guide` or `/draft` with a question or file caption for a text-only response. The configured provider receives the prompt and any attached document excerpts. Reply to the result to continue in that mode with the quoted text, or use `/stop reply` to cancel. A question like “How would I send this?” also requests instructions. These modes use the Telegram request and attachments without loading Mac chat history or starting a Mac task.
+
+**Voice notes** starts off. Enable it on the paired Mac in **Tasks & files**. A direct uncaptioned Ogg Opus note up to one minute and 2 MB uses on-device speech recognition for the selected language. The Mac needs Speech Recognition access and support for the codec and language. Reply to the transcript to correct it. Use the buttons to discard it, choose **Ask**, **Draft** or **Guide**, or start a separate background task. The transcript alone forms the new request. Use the current task's own question to answer it or approve an action. Reviews expire after two minutes, and `/stop voice` clears an active review. Clinqy downloads the audio temporarily, and Telegram retains the chat message.
+
+Plain Mac tasks default to **Background** for isolated browser tabs and supported file tools. Choose **Normal** to use the Mac's screen and input. Say “use normal mode Clinqy,” `foreground: …` or `background: …` in the request. Each task gets a status card that updates in place and shows the final outcome. Background browser tasks share a concurrent queue with the Mac UI, and desktop work has its own slot.
+
+Each attachment must fit Telegram's 20 MB download limit. Task attachments stay in `~/Library/Application Support/Clinqy/Telegram/` for follow-ups, and the task receives their exact paths. Failed or missing attachments stop their request while the next queued task can still run. Reply to a task's status message to steer it or add files. Use `/new <task>` to start a separate request. A browser request with its own new URL also starts separately from a task waiting for input.
+
+Use `/status` for an overview of active runs or ask “how far along?” for the selected task's mode, stage and completed steps. `/runs` (also `/tasks`) lists recent tasks in the chat. `/task <id>` selects one. `/status`, `/result`, `/screenshot` and `/stop` also accept a task ID. Use `/pause` and `/resume` to pause and continue a live task. `/takeover` pauses it and shows its tab or window on the Mac. `/handback` lets it inspect that target again before acting. `/stop` targets the selected task. `/stop all` clears Telegram-started work, pending attachments and reviews. Mac-started tasks continue.
+
+After a restart or lock, find a task with `/runs` or in **Tasks & Recovery** on the Mac. Review a queued request and its files, then use `/run <id>` to start it. Use `/resume <id>` for an interrupted task. Clinqy keeps the original task record and checks the existing outcome before continuing from an uncertain action. Recovery requires the original pairing and current task access. A redelivered Telegram task message keeps its original task. Use the current card to control the resumed attempt. **Run again** starts a fresh Telegram task when the original attachments are available and the earlier attempt has no unresolved action. Saved text outcomes remain available after restarting.
+
+Reply to the exact question message or use its buttons for a choice or approval. Phone approval of a consequential action applies to that action once. The buttons expire after answering. Enter passwords and codes and review local-only connection requests on the Mac. Asking “how can I do it?” keeps the task paused. **Open on Mac** or `/open` reveals the task's pinned tab or window. Complete a CAPTCHA there yourself, then reply when done.
+
+`/screenshot` captures the task's pinned tab or window and pauses during private input. When enabled, automatic screenshots can appear on the live card, with questions or in the completion result. Attached images reach the model as visual input. For requested page images, Clinqy finds image sources on the page and sends actual photos. If a download is blocked, it can crop a fully visible image in the task's tab. Media requests require Telegram's delivery acknowledgement before Clinqy reports success. Grouped browser work uses one parent card, with child questions routed to the correct task and detailed results available on demand.
+
+`/result` or “what did you fill?” shows the full output, including every form field, warnings and links. Long output spans several messages. When a form needs approval, check the displayed answers and choose **Submit** or **Edit**. Changed answers or another form require a fresh review. The completion distinguishes filling from submission and includes the result once. Follow-ups such as “change the location to Pune” can use the previous task's output as context for 30 minutes.
 
 Run `tests/telegram.sh` and `node tests/telegram-screenshot.mjs` to check conversation routing, attachment handling and screenshot targeting with mocked APIs. `tests/site/telegram-review.html` is a local-only demo form for background conversation checks; it never sends an application anywhere.
 
@@ -119,7 +317,7 @@ Use **Show Background Work** to open the task view. Files, PDFs, media and suppo
 
 Actions distinguish **confirmed**, **unverified**, **failed** and **refused** outcomes. Input sent to an app is not automatically a confirmed checkpoint. Uncertain sends/submissions stay stopped until the requested outcome is checked with fresh evidence; generic visual changes and closed dialogs do not prove success. Native screenshots, accessibility elements and coordinate actions are bound to one observed window; stale or ambiguous targets require another observation.
 
-Scheduled requests and daily workflows always start in background mode with no foreground selection, clipboard or follow-up context. Each occurrence is saved as a unique task before the schedule advances, so a handoff retry cannot create a duplicate job. Restored queued occurrences require review; interrupted submissions never replay automatically. New schedules default to catching up once after wake/relaunch, coalescing missed repeats. The New Schedule menu also offers skipping runs more than two hours late; older schedules keep that previous skip behavior. Storage failures and skipped runs appear in the Schedules menu. Schedules run locally while Clinqy is open and the Mac is awake; closing the chat window does not quit Clinqy.
+Scheduled requests and daily workflows always start in background mode with no foreground selection, clipboard or follow-up context. Each occurrence is saved as a unique task before the schedule advances, so a handoff retry cannot create a duplicate job. Restored queued occurrences require review; interrupted submissions never replay automatically. The schedule editor defaults to skipping runs more than two hours late. Requests scheduled through the assistant default to catching up once after wake or relaunch, coalescing missed repeats. Existing schedules keep their saved policy. Storage failures and skipped runs appear in the Schedules menu. Schedules run locally while Clinqy is open and the Mac is awake; closing the chat window does not quit Clinqy.
 
 Validation: `zsh tests/browser-navigation.sh` checks URL and streamed-action identity. `node tests/extension-background.mjs` checks extension task ownership, inactive tab creation, uncertain-open deduplication across worker restarts, focus emulation, audio-preserving cleanup and failed attachment with mocked browser APIs. `zsh tests/background-tasks.sh` checks persistence, interruption, queue review and capability routing. `zsh tests/chrome-worker.sh` uses two temporary headless Chrome profiles and local dummy pages to check form input, upload bytes and intercepted choosers, screenshots, targeting, orphan cleanup, disconnect handling and unchanged host clipboard/foreground application. It never uses your signed-in browser or submits to an external site.
 
@@ -246,7 +444,7 @@ The bar's footer has **Dry run**, **Background**, **Circle**, **Watch**, **Skill
   - **Dropdowns.** It searches the list the dropdown opened and scrolls lists that load as you go. Matching is loose ("USA" = "United States", "Sr." = "Senior", "Bangalore" = "Bengaluru"). If the list can't be clicked, it uses the arrow keys.
   - **Uploads.** A file goes into the page's upload field directly, through the site's own upload button (even one that makes its field on the spot), or through the Mac file picker as a last resort.
   - **Apps with few listed elements.** In WhatsApp and other apps that expose little to Accessibility, it clicks text it finds on screen with text recognition.
-- **Companion cursor.** A glowing blue arrow rides beside your pointer. It flies in arcs to its targets, frames what it's about to use, ripples on click, and floats away when you're idle. It can **mark** things on screen for you with a hand-drawn circle and arrow ("where is…").
+- **Companion cursor.** A glowing blue arrow rides beside your pointer. It flies in arcs to its targets, frames what it's about to use, ripples on click, and floats away when you're idle. On Mac, ask Clinqy to draw labeled arrows, highlights, lines or rings around several visible targets. Marks follow browser elements and native Accessibility bounds during scrolling and disappear when their targets change. Marks placed using only screenshot pixels expire sooner and clear on scroll.
 - **Sees the whole Mac.**
   - Native apps through the Accessibility tree (Electron apps too).
   - Web pages through a **browser extension**: exact elements, verified typing that survives autofill, dropdowns, reading.
@@ -292,10 +490,16 @@ The bar's footer has **Dry run**, **Background**, **Circle**, **Watch**, **Skill
 ## Build & run
 
 ```bash
-./build.sh run        # builds build/Clinqy.app, signs it, and launches it
+./build.sh --preview  # separate ad-hoc archive under build/previews, no install or launch
+./build.sh --signed-preview  # use the existing Clinqy development identity, no install or launch
+./build.sh run        # builds, signs, installs in /Applications and launches
 ```
 
-On first launch, grant the permissions Clinqy asks for (menu bar icon → **Check Permissions…**):
+Choose one build command. For repeat testing on a development Mac, use `--signed-preview` to keep the same signing identity across rebuilds. It requires the existing `CursorBoy Local Signing` certificate and private key. It does not create a certificate or reset privacy permissions. The ad-hoc `--preview` option needs no signing identity and macOS may ask for permissions again after a rebuild.
+
+Both preview options produce local, unnotarized builds. Quit the running copy before opening a preview. The preview uses the normal bundle ID, chats and settings. The startup dialog asks before opening the workspace, since configured Telegram polling and due schedules can start immediately. The preview skips login registration, automatic updates and command-line link installation. Its bundled update command only supports `--check`. Open the matching preview before using its desktop commands. The bundled command will report a different running copy instead of switching builds.
+
+On first launch, grant the permissions Clinqy asks for (menu bar icon → **Preferences → Check Permissions…**):
 
 | Permission | Why |
 |---|---|
@@ -305,7 +509,7 @@ On first launch, grant the permissions Clinqy asks for (menu bar icon → **Chec
 | Automation | AppleScript fallback for scriptable apps |
 | Calendars & Reminders | Adding and finding events and reminders (asked the first time you schedule something) |
 
-The first `./build.sh` on a Mac creates a self-signed "CursorBoy Local Signing" certificate in your login keychain and signs every build with it. macOS ties Accessibility and Screen Recording to the app's signature, so this keeps them granted across rebuilds. Without it each rebuild would quietly lose them while System Settings still showed Clinqy switched on.
+The first regular install build on a Mac creates a self-signed "CursorBoy Local Signing" certificate in your login keychain and signs every build with it. macOS ties Accessibility and Screen Recording to the app's signature, so this keeps them granted across rebuilds. Without it each rebuild would quietly lose them while System Settings still showed Clinqy switched on.
 
 Voice uses the speech model macOS already keeps for Dictation. If this Mac doesn't have the one for your voice language yet, macOS fetches it once (it's shared with the rest of the system).
 
@@ -313,7 +517,7 @@ Voice uses the speech model macOS already keeps for Dictation. If this Mac doesn
 
 1. Open `chrome://extensions` (or `arc://extensions`, `brave://extensions`…).
 2. Turn on **Developer mode** and click **Load unpacked**.
-3. Pick the `extension/` folder in this repo.
+3. In **Set Up Clinqy… → Add the browser extension**, click **Copy path, show folder**. Choose that folder in your browser. For a development checkout you can also choose the `extension/` folder in the repo.
 
 It connects to the app on `ws://127.0.0.1:47823`, and only browser-extension origins are accepted. The app reloads the extension by itself when its version (in `manifest.json`) differs from the one the app was built with; `clinqy extension reload` forces it. Elements in embedded frames (e.g. a Greenhouse form inside a careers page) are listed and driven like the rest.
 
@@ -426,11 +630,11 @@ For direct control, start with `clinqy_observe` and pass its session and single-
 
 ## Choosing the model
 
-By default Clinqy runs on the Claude Code CLI with your Claude login. To switch to Antigravity CLI (`agy`) with your Google login, pass `--agy` on the command line or set `PROVIDER=agy-cli` (or `USE_AGY=1`) in `~/.config/clinqy/env`. [`env.example`](env.example) has every option ready to uncomment:
+On Mac, **Dashboard → AI & Model** shows the login status of each installed CLI. Use `claude auth login` or `codex login` in Terminal if needed, then choose **Recheck logins**. The CLIs keep their own credentials. Clinqy checks their status and launches them with their own environment. You can keep API keys configured alongside them and switch in the dashboard. See [env.example](env.example) for file settings.
 
 | Option | Lines in `~/.config/clinqy/env` |
 |---|---|
-| Claude Code CLI (default) | nothing, or `PROVIDER=claude-cli` |
+| Claude Code CLI | `PROVIDER=claude-cli` |
 | Antigravity CLI (`agy`) | `PROVIDER=agy-cli` or `USE_AGY=1` (or `--agy` flag) |
 | Codex CLI | `PROVIDER=codex-cli` |
 | Anthropic API | `PROVIDER=anthropic` and `ANTHROPIC_API_KEY=sk-ant-…` |
@@ -438,7 +642,7 @@ By default Clinqy runs on the Claude Code CLI with your Claude login. To switch 
 | Gemini API | `PROVIDER=gemini` and `GEMINI_API_KEY=…` |
 | OpenRouter | `PROVIDER=openrouter` and `OPENROUTER_API_KEY=sk-or-…` |
 | Ollama | `PROVIDER=ollama` and `LOCAL_MODEL=qwen3-vl` |
-| Any OpenAI-compatible server | `PROVIDER=openai-compatible`, `OPENAI_BASE_URL=…`, `OPENAI_COMPATIBLE_API_KEY=…` and `LOCAL_MODEL=…` |
+| Any OpenAI-compatible server | `PROVIDER=openai-compatible`, `OPENAI_COMPATIBLE_BASE_URL=…`, `OPENAI_COMPATIBLE_API_KEY=…` and `LOCAL_MODEL=…` |
 
 On macOS, Codex uses a persistent app-server transport by default:
 
@@ -459,7 +663,7 @@ PROVIDER=agy-cli
 
 Put each `KEY=value` on its own line, with no comment after the value. `chmod 600 ~/.config/clinqy/env` keeps your keys private.
 
-If `PROVIDER` isn't set (and there's no `--agy` / `USE_AGY=1`), Clinqy picks what this computer has: Claude Code if you're logged in, then Codex CLI, then `agy`, then an installed Claude Code, then the first API key it finds (Anthropic, OpenAI, Gemini, OpenRouter). On Windows a running Ollama comes before the API keys, and Claude Code is the last fallback.
+If `PROVIDER` isn't set (and there's no `--agy` / `USE_AGY=1`), Clinqy picks what this computer has: Claude Code if you're logged in, then a signed-in Codex CLI, then `agy`, then the first API key it finds (Anthropic, OpenAI, Gemini, OpenRouter). On Windows a running Ollama comes before the API keys, and Claude Code is the last fallback.
 
 `CLAUDE_MODEL` / `AGY_MODEL` (the agent) and `FAST_MODEL` (the helper for routine steps) work with every provider. Leave them as `sonnet` / `haiku` / `opus` to get each provider's matching tier, or set any model id the provider accepts. On macOS, optional `CODEX_MODEL` selects an explicit Codex CLI model ID; leave it unset to use Codex's configured default:
 
@@ -479,7 +683,7 @@ Notes:
 - **Effort.** `CLAUDE_EFFORT` and `AGY_EFFORT` also set the reasoning effort for models. On `agy` it applies to the Gemini models (`gemini-3.8-flash`, or a fixed `gemini-3.8-flash-low` / `-medium` / `-high` id); the Claude ids there don't take it.
 - **Antigravity and screenshots.** `agy`'s stream-json input is text only, so a screenshot goes to the model as a file it opens with its `view_file` tool: a screenshot turn costs one extra model round trip (about 4 s on Gemini Flash). The element list is text and costs nothing extra, which is why Clinqy only takes a screenshot when the list isn't enough. `agy models` shows which ids your account can use; `AGY_MODEL=gemini-3.8-flash` is the fastest, `sonnet` (the default) the better reasoner.
 - **Rate limits.** The system prompt is about 10k tokens. A free-tier OpenAI account (10k tokens/min) can't fit it on the larger models.
-- **Which one is in use.** Menu bar → **Check Permissions…** shows the current provider.
+- **Which one is in use.** Menu bar → **Preferences → Check Permissions…** shows the current provider.
 
 ## Configuration
 
@@ -487,9 +691,11 @@ Optional `KEY=value` lines in `~/.config/clinqy/env` (start from [`env.example`]
 
 | Key | Default | |
 |---|---|---|
-| `PROVIDER` | `claude-cli` | Which model service to use (use `agy-cli` or `--agy` / `USE_AGY=1` for Antigravity, see [Choosing the model](#choosing-the-model)) |
+| `PROVIDER` | automatic on Mac | Which model service to use (use `agy-cli` or `--agy` / `USE_AGY=1` for Antigravity, see [Choosing the model](#choosing-the-model)) |
 | `ANTHROPIC_API_KEY` · `OPENAI_API_KEY` · `GEMINI_API_KEY` · `OPENROUTER_API_KEY` · `OPENAI_COMPATIBLE_API_KEY` | | API keys for the HTTP providers |
-| `OPENAI_BASE_URL` | per provider | Endpoint for `openai`, `ollama` or `openai-compatible` |
+| `OPENAI_BASE_URL` | OpenAI API | OpenAI HTTP endpoint |
+| `OLLAMA_BASE_URL` · `OPENAI_COMPATIBLE_BASE_URL` | provider-specific | Separate endpoints on Mac. An older local `OPENAI_BASE_URL` setting is recognized for the selected local provider. |
+| `OPENAI_REALTIME_MODEL` | `gpt-realtime-2.1` | Optional model for explicitly enabled OpenAI Realtime sessions on Mac |
 | `LOCAL_MODEL` | `qwen3-vl` | Model for `ollama` / `openai-compatible` |
 | `CLAUDE_PATH` · `AGY_PATH` · `CODEX_PATH` | auto-detected | Path to each CLI |
 | `CLAUDE_MODEL` / `AGY_MODEL` | `sonnet` | Model for the agent (any provider) |
