@@ -17,7 +17,8 @@ setup = section("Onboarding", "enum ModelChoice:", "    /// Opens Terminal")
 dashboard = section("Dashboard", "@MainActor\nfinal class DashboardModel:", "    func saveLimits()")
 (root / "Forms.swift").write_text(
     "import SwiftUI\n" + providers + "\n" + setup +
-    "\n    let browsers = [FixtureBrowser]()\n    func watchAutoLoad() {}\n}\n" + dashboard + "\n}\n")
+    "\n    let browsers = [FixtureBrowser]()\n    func watchAutoLoad() {}\n" +
+    "    var pendingTest: Task<Void, Never> { connectionTest! }\n}\n" + dashboard + "\n}\n")
 PY
 swiftc -parse-as-library "$out/Forms.swift" Sources/Clinqy/{ConnectionDrafts,Secrets}.swift tests/ProviderSetupTests.swift -o "$out/forms"
 env -i PATH=/usr/bin:/bin HOME="$out" CFFIXED_USER_HOME="$out" "$out/forms"

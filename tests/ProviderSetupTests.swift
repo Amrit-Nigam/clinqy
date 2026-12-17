@@ -23,10 +23,19 @@ enum CLIEnvironment {
 enum Brain { static func defaultModel(for provider: Provider) -> String { "sonnet" } }
 struct AgySession {
     static let claudePath: String? = nil, agyPath: String? = nil
+    @MainActor static var pending: CheckedContinuation<String, Never>?
     init(system: String, model: String, provider: Provider) throws {}
-    func send(_ text: String) async throws -> String {
-        try? await Task.sleep(for: .milliseconds(60))
-        return "OK"
+    @MainActor func send(_ text: String) async throws -> String {
+        await withCheckedContinuation { Self.pending = $0 }
+    }
+    @MainActor static func nextRequest() async throws -> CheckedContinuation<String, Never> {
+        let deadline = ContinuousClock.now + .seconds(10)
+        while pending == nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        guard let reply = pending else { fatalError("No connection test reached the fixture") }
+        pending = nil
+        return reply
     }
     func close() {}
 }
@@ -59,14 +68,19 @@ struct AgySession {
         check(model.choice == .compatible && model.baseURL == "http://localhost:1234/v1" && model.apiKey == "compatible draft", "restore custom server")
         model.runTest()
         check(model.test == .running, "pending connection")
-        try await Task.sleep(for: .milliseconds(10))
+        let cancelled = model.pendingTest
+        let lateReply = try await AgySession.nextRequest()
         model.apiKey = "other key"
-        try await Task.sleep(for: .milliseconds(130))
+        lateReply.resume(returning: "OK")
+        await cancelled.value
         check(model.test == .idle, "a late reply cannot validate an edited key")
         check(Config.value("OPENAI_API_KEY") == "saved", "distinct saved credentials")
         model.runTest()
-        try await Task.sleep(for: .milliseconds(130))
-        guard case .passed = model.test else { fatalError("Test did not complete") }
+        let current = model.pendingTest
+        let reply = try await AgySession.nextRequest()
+        reply.resume(returning: "OK")
+        await current.value
+        check(model.test == .passed("Connected · OK"), "current reply validates the saved connection")
         model.localModel = "next model"
         check(model.test == .idle, "editing the model clears stale results")
         model.step = .browser
