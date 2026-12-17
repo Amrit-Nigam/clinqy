@@ -378,6 +378,7 @@ final class TelegramAPI: URLProtocol {
         worker.narration = "Filling contact details"; store.update(worker.taskRecordID, completedSteps: 2)
         worker.question = .init(text: "Which location?"); store.update(worker.taskRecordID, state: .waiting)
         conversation.ask("Which location?", options: ["Delhi", "Mumbai"], sensitive: false, from: worker)
+        await conversation.waitForDelivery()
         try await wait { TelegramAPI.option("Delhi") != nil }
         let oldQuestion = TelegramAPI.option("Delhi")!
         let oldQuestionMessage = TelegramAPI.bodies("sendMessage").last { ($0["text"] as? String)?.contains("Which location?") == true }!["_responseMessageID"] as! Int
@@ -416,6 +417,7 @@ final class TelegramAPI: URLProtocol {
         check(TelegramAPI.texts().count == beforePresent, "intermediate output does not create unsolicited review spam")
         worker.question = .init(text: "Please review these answers. Submit or edit?")
         conversation.ask(worker.question!.text, options: ["Submit", "Edit"], sensitive: false, requiresReply: true, from: worker)
+        await conversation.waitForDelivery()
         try await wait { TelegramAPI.texts().contains { $0.contains("Field 24") } }
         check(TelegramAPI.texts().contains { $0.contains("detail 24") }, "submission review preserves all fields across chunks")
         try await wait { TelegramAPI.option("Submit") != nil }
@@ -507,6 +509,7 @@ final class TelegramAPI: URLProtocol {
         check(browsers.allSatisfy { $0.answers.isEmpty }, "a progress notice cannot act as an approval prompt")
         parallel.handle(message("yes")); try await wait { TelegramAPI.texts().contains { $0.contains("More than one task") } }
         check(browsers.allSatisfy { $0.answers.isEmpty }, "ambiguous plain answer cannot reach a random parallel task")
+        await parallel.waitForDelivery()
         tap(parallel, TelegramAPI.option("Answer 0")!); check(browsers[0].answers == ["Answer 0"] && browsers[1].answers.isEmpty, "parallel question buttons are task-scoped")
         // A second URL while a question waits is another request, never its answer.
         parallel.handle(message("background: read https://example.com/third")); try await wait { browsers.count == 3 }
@@ -813,6 +816,7 @@ final class TelegramAPI: URLProtocol {
         try await wait { TelegramAPI.texts().contains { $0.contains("Cancel the order?") && $0.contains("No answer in 10 min → I'll choose “No”") } }
         check(TelegramAPI.bodies("sendPhoto").count == photosBeforeQuestion + 1, "question arrives once, with a screenshot of the task target")
         check(TelegramAPI.texts().filter { $0.contains("Cancel the order?") }.count == 1, "duplicate question delivery is ignored")
+        await mirror.waitForDelivery()
         tap(mirror, TelegramAPI.option("No")!)
         check(macAgent.answers == ["No"], "option button answers the mirrored run")
         RunSupervisor.shared.answered(run: macID); macAgent.question = nil
@@ -878,6 +882,7 @@ final class TelegramAPI: URLProtocol {
         // Skip answers with the safest option; a second tap is idempotent.
         liveWorker.question = .init(text: "Pay for express shipping?")
         live.ask("Pay for express shipping?", options: ["Pay now", "Skip shipping upgrade"], sensitive: false, from: liveWorker)
+        await live.waitForDelivery()
         try await wait { TelegramAPI.option("Skip") != nil && TelegramAPI.texts().contains { $0.contains("Pay for express shipping?") } }
         let skip = TelegramAPI.option("Skip")!
         tap(live, skip); tap(live, skip)

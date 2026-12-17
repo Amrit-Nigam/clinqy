@@ -2177,6 +2177,12 @@ final class Telegram: ObservableObject {
         return chunks
     }
 
+    #if CLINQY_TELEGRAM_TESTS
+    /// The mock records an outgoing request before URLSession delivers its response.
+    /// Wait for the real send queue to bind the returned message ID before testing taps.
+    func waitForDelivery() async { await sending?.value }
+    #endif
+
     private func enqueue(_ work: @escaping @MainActor () async -> Void) {
         let previous = sending
         let revision = accessRevision
