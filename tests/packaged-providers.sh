@@ -34,7 +34,8 @@ CLAUDE
 chmod +x "$out/claude" "$out/codex"
 python3 tests/fake-http-provider.py "$out/port" &
 server=$!
-for i in {1..100}; do [[ -s "$out/port" ]] && break; sleep 0.05; done
+source tests/wait-for-provider.sh
+wait_for_provider "$server" "$out/port"
 endpoint="http://127.0.0.1:$(cat "$out/port")/packaged"
 run_fixture() {
     env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$out/home" CFFIXED_USER_HOME="$out/home" TMPDIR="$out/tmp/" \
