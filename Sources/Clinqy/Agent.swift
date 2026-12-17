@@ -289,9 +289,11 @@ final class Agent: ObservableObject {
     private var openChecklist: [TaskStore.ChecklistItem] { outcomeChecklist.filter { !$0.complete && $0.supersededAt == nil } }
     private var checklistContext: String {
         guard !outcomeChecklist.isEmpty else { return "" }
-        return "\nOutcome checklist (only successful verify with step completes an outcome):\n" + outcomeChecklist.map {
-            $0.id + " [" + ($0.supersededAt != nil ? "superseded by user update" : $0.complete ? "verified" : "open") + "] " + $0.title
-        }.joined(separator: "\n") + (checklistRevisionAllowed ? "\nThe user supplied new instructions. If they change scope, plan may include supersede:[\"s-id\"] for only those changed outcomes; history is preserved." : "")
+        let rows = outcomeChecklist.map { step -> String in
+            let status = step.supersededAt != nil ? "superseded by user update" : (step.complete ? "verified" : "open")
+            return "\(step.id) [\(status)] \(step.title)"
+        }.joined(separator: "\n")
+        return "\nOutcome checklist (only successful verify with step completes an outcome):\n" + rows + (checklistRevisionAllowed ? "\nThe user supplied new instructions. If they change scope, plan may include supersede:[\"s-id\"] for only those changed outcomes; history is preserved." : "")
     }
     /// The last document this run read in full, kept in history so a follow-up ("now the answers") needn't find it again.
     private var readText: String?
