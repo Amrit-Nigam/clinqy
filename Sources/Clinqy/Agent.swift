@@ -1330,6 +1330,13 @@ final class Agent: ObservableObject {
         var promptedTargetSearch = false
         var promptedFirstNavigation = false
         var reconcileVerification = false
+        var requestedResult = Background.active && parallelBrowserTasks == nil && !runDry
+            ? ActionContract.clickResult(in: request) : nil
+        var resultTab: BrowserBridge.TabInfo?
+        var resultDeadline = Date.distantPast
+        var attemptedClick = false
+        var promptedClick = false
+        var reconciledResult = false
         var lastScreen = ""
         // What the model was last shown, so later turns can say only what changed (see screenText).
         var shown: Observation?
@@ -1483,6 +1490,7 @@ final class Agent: ObservableObject {
             // Anything the user added mid-task comes first: it can change the plan.
             if !addedNotes.isEmpty {
                 reconcileVerification = false
+                requestedResult = nil
                 message = "The user added while you were working (take it into account; it may change the plan):\n"
                     + addedNotes.map { "- \($0)" }.joined(separator: "\n") + "\n\n" + message
                 addedNotes = []
@@ -1711,6 +1719,7 @@ final class Agent: ObservableObject {
                         action["id"] = "w\(id)"
                     }
                 }
+                let clickPage = kind == "click" && requestedResult != nil ? context.page : nil
                 let result: ActionResult
                 if i == 0, earlyIsFirst, let e = early {
                     result = e.result
@@ -1719,6 +1728,16 @@ final class Agent: ObservableObject {
                     result = await perform(action, context: &context, modelProposed: true)
                     context.actionsSinceSnapshot += 1
                     if result.outcome.status == .unverified { unverifiedCount += 1 }
+                }
+                if kind == "click" {
+                    attemptedClick = true
+                    if let page = clickPage, let id = page.tabId, result.ok, result.outcome.delivery != .notAttempted {
+                        resultTab = .init(id: id, url: page.url, connection: page.connection)
+                        // A short model-generated wait may expire before an asynchronous result.
+                        // Never extend a deadline specified by the user.
+                        let timed = request.range(of: #"(?i)\b(?:timeout|deadline|within|up to)\b|\d+\s*(?:s|sec(?:onds?)?|min(?:utes?)?)\b"#, options: .regularExpression) != nil
+                        resultDeadline = Date().addingTimeInterval(timed ? 0 : 30)
+                    }
                 }
                 if kind == "verify", i == actions.count - 1, result.outcome.isConfirmed, !runDry {
                     confirmedFinalCheck = true
@@ -1807,7 +1826,28 @@ final class Agent: ObservableObject {
                 continue
             }
             if isDone, failures == 0, !cutShort, addedNotes.isEmpty, pendingVerification == nil,
-               TaskCompletionPolicy.staleVerificationSummary(say, confirmed: confirmedFinalCheck) {
+               requestedResult != nil, !attemptedClick, !promptedClick, deliveredMutations == 0,
+               context.page != nil, actions.isEmpty,
+               say.range(of: #"(?i)^(?:I )?(?:couldn['’]t|could not|failed to) click\b"#, options: .regularExpression) != nil {
+                promptedClick = true
+                message = "No click was attempted. Check the current controls once. Only act if the requested control is visible, safe, and authorized. If it is blocked, explain why. Never repeat input."
+                continue
+            }
+            if isDone, failures == 0, !cutShort, addedNotes.isEmpty, pendingVerification == nil,
+               !reconciledResult, let expected = requestedResult, let target = resultTab, let page = context.page,
+               target.id == page.tabId, target.connection == page.connection,
+               TaskCompletionPolicy.staleVerificationSummary(say, confirmed: true) || say.range(of: #"(?i)\b(?:did not|didn['’]t|hasn['’]t|has not|never) (?:appear|show|finish|complete)\b"#, options: .regularExpression) != nil {
+                let currentID = runID
+                let found = await confirmedResult(expected, on: page, until: resultDeadline)
+                guard isRunning, !Task.isCancelled, currentID == runID else { return }
+                if !addedNotes.isEmpty { continue }
+                guard found else { finish(ok: false, say); return }
+                results.append("Confirmed on the task page: " + expected)
+                reconciledResult = true
+                reconcileVerification = true
+            }
+            if reconcileVerification || (isDone && failures == 0 && !cutShort && addedNotes.isEmpty && pendingVerification == nil &&
+               TaskCompletionPolicy.staleVerificationSummary(say, confirmed: confirmedFinalCheck)) {
                 reconcileVerification = true
                 message = "Results:\n" + results.joined(separator: "\n")
                     + "\nA check succeeded after you wrote the answer. Reconcile it with the original request. Report only proven outcomes and any remaining blocker. Return done:true with a final say and an empty actions array. Do not repeat any input."
@@ -1928,7 +1968,23 @@ final class Agent: ObservableObject {
             }
             if isDone, failures == 0 {
                 let finishingRunID = runID
-                finish(ok: true, say.isEmpty ? "Done" : say)
+                var finalAnswer = say.isEmpty ? "Done" : say
+                if let expected = requestedResult {
+                    guard let target = resultTab, let page = context.page,
+                          page.tabId == target.id, page.connection == target.connection else {
+                        finish(ok: false, "The requested click and result could not be verified in the same tab. " + say)
+                        return
+                    }
+                    let found = await confirmedResult(expected, on: page, until: resultDeadline)
+                    guard isRunning, !Task.isCancelled, runID == finishingRunID else { return }
+                    if !addedNotes.isEmpty { continue }
+                    guard found else {
+                        finish(ok: false, "The task tab did not confirm “\(expected)”. Check the page before repeating the action.")
+                        return
+                    }
+                    if !say.contains(expected) { finalAnswer += "\nVerified on the page: " + expected }
+                }
+                finish(ok: true, finalAnswer)
                 guard runID == finishingRunID, phase == .done else { return }
                 if !runDry, !isTest, commandHistoryEligible {
                     // Credit the remembered facts this run put to work, so they rank higher next time.
@@ -5839,6 +5895,17 @@ final class Agent: ObservableObject {
     /// Waits until `text` shows (or, with gone, stops showing) in the page's text, the window's elements or title,
     /// polling cheaply; text recognition on the screen is the last resort, every few polls. "Gone" must hold on two
     /// checks at least half a second apart: pages re-render, and a spinner that blinks out for a frame isn't done.
+    /// Read only the owned tab that received the click. Waiting never repeats input.
+    private func confirmedResult(_ text: String, on page: BrowserBridge.Page, until deadline: Date) async -> Bool {
+        let bridge = BrowserBridge.shared
+        let remaining = min(30, deadline.timeIntervalSinceNow)
+        if remaining >= 0.01 {
+            _ = try? await bridge.perform("waitText", on: page, ["text": text, "gone": false, "ms": Int(remaining * 1000)], timeout: remaining + 3)
+        }
+        guard !Task.isCancelled, let read = try? await bridge.perform("read", on: page) else { return false }
+        return (read["text"] as? String)?.contains(text) == true
+    }
+
     private func waitFor(_ text: String, gone: Bool, seconds: Double, context: inout ActionContext) async -> ActionResult {
         let want = text.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         guard !want.isEmpty, let app = context.app else { return fail("wait needs for:\"<text>\" and an app in front") }

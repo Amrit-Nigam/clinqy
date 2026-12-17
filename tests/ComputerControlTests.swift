@@ -10,6 +10,14 @@ import CryptoKit
         let request = "Click Generate once, then wait for the exact text “Report available”"
         let navigation = ["do": "open_url", "url": "https://example.org"]
         let resultWait = ["do": "wait", "for": "Report available"]
+        check(ActionContract.clickResult(in: request) == "Report available", "retain explicitly requested result")
+        check(ActionContract.clickResult(in: "Tap Export and wait for \"Ready\".") == "Ready", "straight quotes")
+        check(ActionContract.clickResult(in: "Wait for “Go” then click Go") == nil, "prerequisite is not a result")
+        check(ActionContract.clickResult(in: "Click Print, wait for “Busy” to disappear") == nil, "negative condition")
+        check(ActionContract.clickResult(in: "Don't click Send. Wait for “Ready”") == nil, "no input requested")
+        check(ActionContract.clickResult(in: "Click Print, wait for “A” or “B”") == nil, "ambiguous alternative")
+        check(ActionContract.clickResult(in: "Click Print, wait for “A” then wait for “B”") == nil, "multiple checkpoints")
+        check(ActionContract.clickResult(in: "Show history\n\nPrevious Telegram task: " + request) == nil, "exclude prior messages")
         func observeFirst(_ actions: [[String: Any]], _ task: String) -> Bool {
             ActionContract.needsTriggerObservation(request: task, actions: actions)
         }

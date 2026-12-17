@@ -4,6 +4,21 @@ import Foundation
 /// how it is classified for completion evidence. The standalone executor validates against it before any checkpoint
 /// or input, so an ignored argument can never change what an action means (for example `op` on a `type`).
 enum ActionContract {
+    /// Only pin one unambiguous positive result. A prerequisite or an instruction
+    /// to wait for a message to disappear is a different task.
+    static func clickResult(in request: String) -> String? {
+        let task = request.components(separatedBy: "\n\nPrevious Telegram task").first ?? request
+        guard let match = task.range(of: #"\bwait\s+for\s+(?:the\s+)?(?:exact\s+)?(?:text\s+)?["“][^"“”\r\n]{1,180}["”]"#,
+                                     options: [.caseInsensitive, .regularExpression]),
+              task[..<match.lowerBound].range(of: #"\b(?:click|tap)\b"#, options: [.caseInsensitive, .regularExpression]) != nil,
+              task.range(of: #"\b(?:never|without|avoid|not|don['’]t|unless|if|or)\s+(?:click|tap|wait)\b"#,
+                         options: [.caseInsensitive, .regularExpression]) == nil,
+              task[match.upperBound...].range(of: #"(?i)^\s*(?:to\s+|or\b)|\bwait\s+for\b"#, options: .regularExpression) == nil,
+              let quote = task[match].firstIndex(where: { $0 == "\"" || $0 == "“" }) else { return nil }
+        let target = task[task.index(after: quote)..<match.upperBound].dropLast().trimmingCharacters(in: .whitespaces)
+        return target.isEmpty ? nil : target
+    }
+
     /// A first-turn navigation followed by a result wait can omit the interaction
     /// that produces the result. Ask for a fresh plan, never synthesize a click.
     static func needsTriggerObservation(request: String, actions: [[String: Any]]) -> Bool {
