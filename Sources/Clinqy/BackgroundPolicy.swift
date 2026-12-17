@@ -444,8 +444,23 @@ enum OwnedTabRecovery {
 /// answer saying it couldn't reach/open/access something is an inability, not a result. Structured state decides
 /// eligibility; the wording only distinguishes "couldn't" from a legitimate read-only answer.
 enum InabilityFinishPolicy {
+    /// An empty task tab is normal before the first navigation. Only retry a
+    /// planning turn, never an attempted navigation or a delivered action.
+    static func requestsNavigation(_ request: String) -> Bool {
+        let current = request.components(separatedBy: "\n\nPrevious Telegram task").first ?? request
+        guard current.range(of: #"(?i)\b(?:do not|don['’]?t|never|without|avoid|must not)\s+(?:open|visit|navigat|go)"#,
+                            options: .regularExpression) == nil else { return false }
+        return current.range(of: #"(?i)\b(?:open|visit|navigate to|go to)\s+https?://[^\s]+"#,
+                             options: .regularExpression) != nil
+    }
+
+    static func reportsMissingTab(_ answer: String) -> Bool {
+        answer.range(of: #"(?i)\b(?:(?:task|browser) tab (?:is |was )?(?:unavailable|missing|not available|not open)|no (?:owned |active )?(?:task|browser) tab\b)"#,
+                     options: .regularExpression) != nil
+    }
+
     static func indicatesInability(_ answer: String) -> Bool {
-        answer.range(of: #"(?i)\b(couldn['’]?t|could not|can['’]?t|cannot|can not|unable to|was unable to|wasn['’]?t able to|failed to|not able to)\s+(reach|access|connect|open|load|get to|use|find|start|control|read|see)\b"#,
+        reportsMissingTab(answer) || answer.range(of: #"(?i)\b(couldn['’]?t|could not|can['’]?t|cannot|can not|unable to|was unable to|wasn['’]?t able to|failed to|not able to)\s+(reach|access|connect|open|load|get to|use|find|start|control|read|see)\b"#,
                      options: .regularExpression) != nil
             || answer.range(of: #"(?i)\b(no current window|extension (is )?(not connected|unavailable|disconnected)|not connected to (the )?(browser|extension))\b"#,
                             options: .regularExpression) != nil

@@ -22,6 +22,13 @@ import CryptoKit
         check(!observeFirst([navigation, ["do": "click", "id": "w1"], resultWait], request), "wait after actual input")
         check(!observeFirst([["do": "type"], navigation, resultWait], request), "never suggest a retry after earlier input")
         check(!observeFirst([resultWait], request), "later standalone wait")
+        check(InabilityFinishPolicy.requestsNavigation("On Brave, open http://localhost:8080/demo in your tab."), "new task tab navigation")
+        check(!InabilityFinishPolicy.requestsNavigation("Don't open https://example.org"), "negative navigation request")
+        check(!InabilityFinishPolicy.requestsNavigation("Explain this URL https://example.org"), "reading a URL is not navigation")
+        check(!InabilityFinishPolicy.requestsNavigation("Summarize it.\n\nPrevious Telegram task: Open https://example.org"), "previous link is not current intent")
+        check(InabilityFinishPolicy.reportsMissingTab("Brave task tab unavailable"), "missing task tab before navigation")
+        check(InabilityFinishPolicy.mustFail(answer: "Browser tab is not available", deliveredMutations: 0, surfaceFailures: 1, taskSurfaceReached: false), "unavailable tab is not a successful result")
+        check(!InabilityFinishPolicy.mustFail(answer: "No browser tab", deliveredMutations: 0, surfaceFailures: 1, taskSurfaceReached: true), "observed text does not negate a verified page")
         check(!RunLoopProgress.stalled(screenUnchanged: true, failures: 0, scrollAdvanced: true),
               "a confirmed pane scroll advances even if the same controls remain visible")
         check(RunLoopProgress.stalled(screenUnchanged: true, failures: 0, scrollAdvanced: false),

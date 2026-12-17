@@ -1328,6 +1328,7 @@ final class Agent: ObservableObject {
         var escalated: Set<String> = []
         var askedForAnswer = false
         var promptedTargetSearch = false
+        var promptedFirstNavigation = false
         var lastScreen = ""
         // What the model was last shown, so later turns can say only what changed (see screenText).
         var shown: Observation?
@@ -1770,6 +1771,19 @@ final class Agent: ObservableObject {
                 message = "Results:\n" + results.joined(separator: "\n")
                     + "\nReview the collected worker evidence and produce the combined answer before finishing."
                 continue
+            }
+            if isDone, actions.isEmpty, Background.active, !runDry, parallelBrowserTasks == nil,
+               Background.tab == nil, pendingVerification == nil, !taskSurfaceReached, deliveredMutations == 0,
+               InabilityFinishPolicy.requestsNavigation(request) {
+                if turn == 0, early == nil, surfaceFailures == 0, InabilityFinishPolicy.reportsMissingTab(say) {
+                    promptedFirstNavigation = true
+                    message = "No page action has run. A new task starts without a tab. If authorized, use open_url with the requested URL to create your own task tab, then inspect it. Respect all approval and refusal rules. If blocked, report the reason."
+                    continue
+                }
+                if promptedFirstNavigation || InabilityFinishPolicy.reportsMissingTab(say) {
+                    finish(ok: false, "The requested page was not reached. " + say)
+                    return
+                }
             }
             if isDone, actions.isEmpty, pendingVerification == nil, let page = context.page,
                TaskCompletionPolicy.shouldSearchBelow(say, hasMoreBelow: page.scrollMax > page.scrollY + 2 || page.below > 0,
@@ -2267,6 +2281,10 @@ final class Agent: ObservableObject {
         Running apps: \(running.joined(separator: ", "))
         Default browser: \(Launcher.defaultBrowserName ?? "unknown")
         """
+        if Background.active, Background.tab == nil, parallelBrowserTasks == nil,
+           InabilityFinishPolicy.requestsNavigation(request) {
+            text += "\nA new background job starts without a task tab. Use open_url for authorized navigation to the requested URL. It creates the owned tab. Inspect the controls before waiting for the result of a requested interaction."
+        }
         if parallelBrowserTasks != nil {
             text += "\nThis request explicitly asks for independent browser work in parallel. Before opening pages, split it into one complete goal per tab/task with {\"do\":\"parallel_browser\",\"tasks\":[\"first goal\",\"second goal\",\"third goal\"]}. Preserve the user's constraints in each goal. Children get separate browser tabs, models and verification, and can ask their own login questions. Only split genuinely independent goals; do not split dependent steps. The coordinator collects actual child results and finishes the group. Do not open each site sequentially yourself."
         }
