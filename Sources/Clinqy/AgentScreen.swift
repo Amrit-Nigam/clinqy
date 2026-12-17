@@ -24,7 +24,7 @@ enum AgentScreen {
     /// Its bounds in global top-left coordinates (CGEvent/Accessibility space), making it if needed.
     /// nil when this macOS can't make one, or it isn't opted in (the caller works behind the user's windows instead).
     static func ensure() -> CGRect? {
-        guard optedIn else { return nil }
+        guard !PlaybackMode.enabled, optedIn else { return nil }
         if let id, CGDisplayIsActive(id) != 0 || CGDisplayIsOnline(id) != 0 { return CGDisplayBounds(id) }
         guard let made = make() else { return nil }
         display = made.display

@@ -13,22 +13,20 @@ final class OnboardingWindow: NSWindow, NSWindowDelegate {
     static let stepKey = "onboardingStep"
     static var isDone: Bool { UserDefaults.standard.bool(forKey: doneKey) }
 
-    private var onFinish: () -> Void = {}
+    private var onFinish: (SetupDestination) -> Void = { _ in }
     private let model: OnboardingModel
     private let dashboardModel: DashboardModel
     private var visibilityObserver: NSObjectProtocol?
 
     /// `run` hands a task to the agent (for "Let Clinqy do it"); `isRunning` says whether one is still going.
-    init(onFinish: @escaping () -> Void, run: @escaping (String) -> Void, isRunning: @escaping () -> Bool,
+    init(onFinish: @escaping (SetupDestination) -> Void, run: @escaping (String) -> Void, isRunning: @escaping () -> Bool,
          providerChanged: @escaping () -> Void, shortcutsChanged: @escaping () -> Void,
          captureChanged: @escaping (Bool) -> Void) {
         let setup = OnboardingModel()
         model = setup
         dashboardModel = DashboardModel(providerChanged: providerChanged, shortcutsChanged: shortcutsChanged,
-                                        captureChanged: captureChanged, providerSetup: { [weak setup] in
-            setup?.refreshConfiguration()
-            setup?.step = .model
-            setup?.showingDashboard = false
+                                        captureChanged: captureChanged, providerSetup: { [weak setup] provider in
+            setup?.editProvider(provider)
         })
         Brand.registerFonts()
         super.init(contentRect: NSRect(origin: .zero, size: OnboardingView.size),
@@ -43,9 +41,12 @@ final class OnboardingWindow: NSWindow, NSWindowDelegate {
         delegate = self
         backgroundColor = .windowBackgroundColor
         model.destinationChanged = { [weak self] showing in
+            self?.appearance = showing ? NSAppearance(named: .darkAqua) : nil
             self?.title = showing ? "Clinqy Dashboard" : "Set up Clinqy"
         }
-        model.finish = { [weak self] in self?.complete() }
+        model.finish = { [weak self] in self?.complete(.workspace) }
+        model.practice = { [weak self] destination in self?.complete(destination) }
+        model.providerChanged = providerChanged
         model.run = run
         model.isRunning = isRunning
         // Out of the way while Clinqy works on screen, back when it's done.
@@ -66,12 +67,28 @@ final class OnboardingWindow: NSWindow, NSWindowDelegate {
     }
 
     func presentSetup() {
+        model.endProviderEdit()
         model.refreshConfiguration()
         model.showingDashboard = false
         present()
     }
 
-    func presentDashboard() {
+    func presentPermissions() {
+        model.endProviderEdit()
+        model.showingDashboard = false
+        model.step = .permissions
+        present()
+    }
+
+    private var sizedDashboard = false
+    func presentDashboard(_ entry: DashboardModel.Entry = .overview) {
+        if !sizedDashboard, let area = (screen ?? NSScreen.main)?.visibleFrame {
+            sizedDashboard = true
+            let size = DashboardShell.idealSize
+            setContentSize(NSSize(width: min(size.width, area.width), height: min(size.height, area.height)))
+            center()
+        }
+        dashboardModel.open(entry)
         model.showingDashboard = true
         dashboardModel.refresh(settings: true)
         present()
@@ -84,14 +101,15 @@ final class OnboardingWindow: NSWindow, NSWindowDelegate {
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    private func complete() {
+    private func complete(_ destination: SetupDestination) {
         UserDefaults.standard.set(true, forKey: Self.doneKey)
         UserDefaults.standard.removeObject(forKey: Self.stepKey)
         close()
-        onFinish()
+        onFinish(destination)
     }
 
     func windowWillClose(_ notification: Notification) {
+        MacPermissionGuide.shared.dismiss()
         NSApp.setActivationPolicy(.accessory)
     }
 
@@ -119,7 +137,9 @@ enum ModelChoice: String, CaseIterable, Identifiable {
         }
     }
 
-    enum Group: String { case cli = "Use a CLI you're logged into", api = "Use an API key", local = "Use a local model" }
+    enum Group: String, CaseIterable {
+        case cli = "Terminal login", api = "API key", local = "Local or custom server"
+    }
     var group: Group {
         switch self {
         case .claude, .agy, .codex: return .cli
@@ -168,6 +188,15 @@ enum ModelChoice: String, CaseIterable, Identifiable {
         }
     }
 
+    var keyManaged: Bool {
+        let env = ProcessInfo.processInfo.environment
+        guard let keyName else { return false }
+        return env[keyName] != nil || (self == .gemini && Config.value(keyName) == nil && env["GOOGLE_API_KEY"] != nil)
+    }
+
+    /// Environment credentials are used directly, never copied into a field or persisted on save.
+    var savedKey: String? { keyManaged ? nil : provider.key }
+
     var keyHint: String {
         switch self {
         case .anthropic: return "sk-ant-…"
@@ -191,7 +220,7 @@ enum ModelChoice: String, CaseIterable, Identifiable {
     /// How to install the CLI, and how to log in once it's there.
     var install: (command: String?, docs: String, login: String)? {
         switch self {
-        case .claude: return ("curl -fsSL https://claude.ai/install.sh | bash", "https://claude.com/claude-code", "claude")
+        case .claude: return ("curl -fsSL https://claude.ai/install.sh | bash", "https://claude.com/claude-code", "claude auth login")
         case .agy: return (nil, "https://antigravity.google/docs/cli/overview", "agy")
         case .codex: return ("npm install -g @openai/codex", "https://github.com/openai/codex", "codex login")
         default: return nil
@@ -224,31 +253,75 @@ final class OnboardingModel: ObservableObject {
         }
     }
 
+    var practice: (SetupDestination) -> Void = { _ in }
     private let persistProgress: Bool
     @Published var showingDashboard = false {
-        didSet { destinationChanged(showingDashboard); updatePolling() }
+        didSet {
+            if showingDashboard { endProviderEdit() }
+            destinationChanged(showingDashboard)
+            updatePolling()
+        }
     }
     var destinationChanged: (Bool) -> Void = { _ in }
     @Published var step: Step {
         didSet {
-            if persistProgress { UserDefaults.standard.set(step.rawValue, forKey: OnboardingWindow.stepKey) }
+            if persistProgress && !editingProvider { UserDefaults.standard.set(step.rawValue, forKey: OnboardingWindow.stepKey) }
         }
     }
+    private var previousStep: Step?
+    var editingProvider: Bool { previousStep != nil }
+
+    func editProvider(_ provider: Provider) {
+        refreshConfiguration()
+        previousStep = step
+        choice = ModelChoice.from(provider)
+        step = .model
+        showingDashboard = false
+    }
+
+    func endProviderEdit() {
+        guard let previousStep else { return }
+        step = previousStep
+        self.previousStep = nil
+    }
+
+    private var lastChoice: [ModelChoice.Group: ModelChoice] = [:]
+    func chooseGroup(_ group: ModelChoice.Group) {
+        guard choice.group != group, !Provider.isManagedByEnvironment else { return }
+        let options = ModelChoice.allCases.filter { $0.group == group }
+        if let next = lastChoice[group] ?? options.first(where: { $0.provider.isConfigured }) ?? options.first {
+            choice = next
+        }
+    }
+
     @Published var choice: ModelChoice {
         didSet {
             guard oldValue != choice else { return }
+            lastChoice[oldValue.group] = oldValue
             // Each provider keeps its own key draft: one service's key is never saved under another's name.
             drafts.stash(apiKey, for: oldValue.rawValue)
-            apiKey = drafts.draft(for: choice.rawValue, saved: choice.keyName.flatMap { Config.value($0) })
-            drafts.beginTest()   // a test still running for the old provider must not report on this one
-            test = .idle
+            apiKey = drafts.draft(for: choice.rawValue, saved: choice.savedKey)
+            if oldValue.group == .local { addressDrafts[oldValue] = baseURL }
+            if choice.group == .local { baseURL = addressDrafts[choice] ?? choice.provider.configuredBaseURL ?? "" }
+            invalidateTest()
         }
     }
     private var drafts = ConnectionDrafts()
-    @Published var apiKey = ""
-    @Published var localModel: String
-    @Published var baseURL: String
+    private var addressDrafts = [ModelChoice: String]()
+    var providerChanged: () -> Void = {}
+    @Published var apiKey = "" { didSet { if apiKey != oldValue { invalidateTest() } } }
+    @Published var localModel: String { didSet { if localModel != oldValue { invalidateTest() } } }
+    @Published var baseURL: String { didSet { if baseURL != oldValue { invalidateTest() } } }
     @Published var test: TestState = .idle
+    @Published private(set) var checkingLogin = false
+    private var connectionTest: Task<Void, Never>?
+
+    private func invalidateTest() {
+        connectionTest?.cancel()
+        connectionTest = nil
+        drafts.beginTest()
+        test = .idle
+    }
     /// Bumped every second while setup is open, so live statuses (CLI found, permission granted, extension
     /// connected) refresh without the user clicking anything.
     @Published var tick = 0
@@ -265,6 +338,8 @@ final class OnboardingModel: ObservableObject {
     enum AutoLoad: Equatable { case idle, working, done, gaveUp }
     @Published var autoLoad: AutoLoad = .idle { didSet { updatePolling() } }
     @Published var browserID = ""
+    @Published private(set) var extensionIssue: String?
+    private var preparedExtensionFolder: URL?
     private var autoStarted: Date?
     private var timer: Timer?
     private var savedConfiguration: [String] = []
@@ -275,11 +350,17 @@ final class OnboardingModel: ObservableObject {
         let current = Provider.current
         choice = ModelChoice.from(current)
         localModel = Config.value("LOCAL_MODEL") ?? "qwen3-vl"
-        baseURL = Config.value("OPENAI_BASE_URL") ?? ""
-        if let name = ModelChoice.from(current).keyName { apiKey = Config.value(name) ?? "" }
+        baseURL = current.configuredBaseURL ?? ""
+        apiKey = ModelChoice.from(current).savedKey ?? ""
         savedConfiguration = [choice.rawValue, apiKey, localModel, baseURL]
         browserID = browsers.first?.id ?? ""
         updatePolling()
+        if Provider.resolvingAutomaticChoice {
+            Task { [weak self] in
+                await Provider.refreshLoginsAsync()
+                self?.refreshConfiguration()
+            }
+        }
     }
 
     /// Setup checks stop with the hidden page; extension auto-loading still needs its completion watcher.
@@ -311,21 +392,35 @@ final class OnboardingModel: ObservableObject {
     private var settings: [String: String?] {
         var s: [String: String?] = ["PROVIDER": choice.provider.rawValue, "USE_AGY": choice == .agy ? "1" : nil]
         let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let name = choice.keyName, !key.isEmpty { s[name] = key }
+        if Provider.isManagedByEnvironment { s = [:] }
+        if let name = choice.keyName, !choice.keyManaged { s[name] = key.isEmpty ? nil : key }
         if choice == .ollama || choice == .compatible {
             s["LOCAL_MODEL"] = localModel.trimmingCharacters(in: .whitespaces)
             let url = baseURL.trimmingCharacters(in: .whitespaces)
-            s["OPENAI_BASE_URL"] = url.isEmpty ? (choice == .ollama ? "http://localhost:11434/v1" : nil) : url
+            s[choice.provider.baseURLSetting] = url.isEmpty ? (choice == .ollama ? "http://localhost:11434/v1" : nil) : url
         }
         return s
     }
 
+    var addressIssue: String? {
+        guard choice.group == .local else { return nil }
+        let address = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if address.isEmpty && choice == .ollama { return nil }
+        guard let parts = URLComponents(string: address),
+              ["http", "https"].contains(parts.scheme?.lowercased() ?? ""),
+              parts.host?.isEmpty == false, parts.user == nil, parts.password == nil,
+              parts.query == nil, parts.fragment == nil, !address.contains(where: \.isWhitespace) else {
+            return "Enter an HTTP or HTTPS server address without credentials, a query or a fragment."
+        }
+        return nil
+    }
+
     var canSave: Bool {
+        if Provider.isManagedByEnvironment && choice.provider != Provider.current { return false }
         switch choice.group {
-        case .cli: return cliPath(choice) != nil
-        case .api: return !apiKey.trimmingCharacters(in: .whitespaces).isEmpty
-        case .local: return !localModel.trimmingCharacters(in: .whitespaces).isEmpty
-                && (choice == .ollama || !baseURL.trimmingCharacters(in: .whitespaces).isEmpty)
+        case .cli: return choice.provider.login.ready || choice.provider.login == .unknown
+        case .api: return choice.keyManaged ? choice.provider.key != nil : !apiKey.trimmingCharacters(in: .whitespaces).isEmpty
+        case .local: return !localModel.trimmingCharacters(in: .whitespaces).isEmpty && addressIssue == nil
         }
     }
 
@@ -333,33 +428,50 @@ final class OnboardingModel: ObservableObject {
         guard [choice.rawValue, apiKey, localModel, baseURL] == savedConfiguration else { return }
         drafts.reset()
         choice = ModelChoice.from(Provider.current)
-        apiKey = choice.keyName.flatMap { Config.value($0) } ?? ""
+        addressDrafts.removeAll()
+        apiKey = choice.savedKey ?? ""
         localModel = Config.value("LOCAL_MODEL") ?? "qwen3-vl"
-        baseURL = Config.value("OPENAI_BASE_URL") ?? ""
+        baseURL = choice.provider.configuredBaseURL ?? ""
         savedConfiguration = [choice.rawValue, apiKey, localModel, baseURL]
     }
 
-    func save() {
+    func save() -> Bool {
+        guard canSave else { return false }
         do {
             try Config.write(settings)
             savedConfiguration = [choice.rawValue, apiKey, localModel, baseURL]
+            providerChanged()
+            return true
         } catch {
             test = .failed("Couldn't save settings: \(error.localizedDescription)")
+            return false
+        }
+    }
+
+    func recheckLogins() {
+        guard !checkingLogin else { return }
+        invalidateTest()
+        checkingLogin = true
+        Task {
+            await Provider.refreshLoginsAsync(force: true)
+            checkingLogin = false
+            tick += 1
         }
     }
 
     /// Saves the choice and sends one real request through it, the same way a task would.
     func runTest() {
-        save()
-        if case .failed = test { return }
+        guard test != .running, save() else { return }
         let generation = drafts.beginTest()
         test = .running
         let provider = choice.provider
         let modelID = Brain.defaultModel(for: provider)
-        Task {
+        connectionTest = Task {
             do {
+                try Task.checkCancellation()
                 let reply = try await withThrowingTaskGroup(of: String.self) { group in
                     group.addTask {
+                        try Task.checkCancellation()
                         let s = try AgySession(system: "You are checking a connection. Reply with exactly one word: OK.",
                                                model: modelID, provider: provider)
                         defer { s.close() }
@@ -374,12 +486,12 @@ final class OnboardingModel: ObservableObject {
                     group.cancelAll()
                     return first
                 }
-                let short = reply.trimmingCharacters(in: .whitespacesAndNewlines).prefix(60)
+                let short = Secrets.mask(reply.trimmingCharacters(in: .whitespacesAndNewlines)).prefix(60)
                 guard drafts.accepts(generation) else { return }
-                test = .passed("It answered: “\(short)”")
+                test = short.isEmpty ? .failed("Empty reply. Check the model and try again.") : .passed("Connected · \(short)")
             } catch {
                 guard drafts.accepts(generation) else { return }
-                test = .failed(error.localizedDescription)
+                test = .failed(Secrets.mask(error.localizedDescription))
             }
         }
     }
@@ -417,10 +529,7 @@ final class OnboardingModel: ObservableObject {
     ]
 
     func open(_ p: Perm) {
-        p.request()
-        if let url = URL(string: p.settingsURL) {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { NSWorkspace.shared.open(url) }
-        }
+        MacPermissionGuide.shared.show(p) { [weak self] in self?.tick += 1 }
     }
 
     /// Screen Recording only takes effect in a fresh process. Setup picks up where it left off.
@@ -428,8 +537,8 @@ final class OnboardingModel: ObservableObject {
         let path = Bundle.main.bundlePath
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/bin/sh")
-        task.arguments = ["-c", "sleep 1; open \"\(path)\""]
-        try? task.run()
+        task.arguments = ["-c", #"sleep 1 && /usr/bin/open "$1""#, "relaunch", path]
+        do { try task.run() } catch { NSApp.presentError(error); return }
         NSApp.terminate(nil)
     }
 
@@ -451,23 +560,25 @@ final class OnboardingModel: ObservableObject {
     /// A stable copy of the bundled extension, outside the app, so updating the app never pulls the folder
     /// out from under the browser.
     var extensionFolder: URL {
-        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Clinqy/extension")
+        preparedExtensionFolder ?? BundledBrowserExtension.defaultFolder
     }
 
     @discardableResult
     func prepareExtension() -> Bool {
-        let fm = FileManager.default
-        guard let bundled = Bundle.main.url(forResource: "extension", withExtension: nil) else {
-            // A development build run from the repo: use the repo's folder as is.
-            return fm.fileExists(atPath: extensionFolder.path)
+        do {
+            guard let prepared = try BundledBrowserExtension.prepare(installMissing: true) else { return false }
+            preparedExtensionFolder = prepared.folder
+            extensionIssue = nil
+            return true
+        } catch {
+            extensionIssue = error.localizedDescription
+            return false
         }
-        try? fm.createDirectory(at: extensionFolder.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? fm.removeItem(at: extensionFolder)
-        return (try? fm.copyItem(at: bundled, to: extensionFolder)) != nil
     }
 
     func openExtensionsPage(_ b: Browser) {
         guard let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: b.id) else { return }
+        browserID = b.id
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/usr/bin/open")
         task.arguments = ["-a", app.path, b.page]
@@ -475,24 +586,34 @@ final class OnboardingModel: ObservableObject {
     }
 
     func revealExtension() {
-        prepareExtension()
+        let folder = prepareExtension() ? extensionFolder : Bundle.main.url(forResource: "extension", withExtension: nil)
+        guard let folder else { return }
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(extensionFolder.path, forType: .string)
-        NSWorkspace.shared.activateFileViewerSelecting([extensionFolder])
+        NSPasteboard.general.setString(folder.path, forType: .string)
+        NSWorkspace.shared.activateFileViewerSelecting([folder])
     }
 
-    var extensionConnected: Bool {
+    var extensionConnection: BrowserBridge.ExtensionConnection {
         guard let browser = browsers.first(where: { $0.id == browserID }),
-              let app = NSRunningApplication.runningApplications(withBundleIdentifier: browser.id).first else { return false }
-        return BrowserBridge.shared.isConnected(app)
+              let app = NSRunningApplication.runningApplications(withBundleIdentifier: browser.id).first else { return .disconnected }
+        return BrowserBridge.shared.extensionConnection(for: app)
     }
+    var extensionConnected: Bool { extensionConnection == .ready }
 
     var canAutoLoad: Bool { AXIsProcessTrusted() && CGPreflightPostEventAccess() && !browsers.isEmpty }
 
     /// Clinqy loads its own extension: opens the browser's extensions page, turns on Developer mode, clicks
     /// Load unpacked and picks the folder. Setup steps aside while it works and comes back when it's done.
     func letClinqyLoadExtension() {
-        guard prepareExtension(), let b = browsers.first(where: { $0.id == browserID }) ?? browsers.first else { return }
+        if extensionConnection == .outdated {
+            extensionIssue = "Reload the extension in the browser. Disable the old copy before loading from a different folder."
+            autoLoad = .gaveUp
+            return
+        }
+        guard let b = browsers.first(where: { $0.id == browserID }) ?? browsers.first, prepareExtension() else {
+            autoLoad = .gaveUp
+            return
+        }
         let task = "foreground: Open \(b.name) and go to \(b.page). If Developer mode (top right) is off, turn it on. "
             + "Click Load unpacked. In the folder dialog press Command+Shift+G, type \(extensionFolder.path), "
             + "press Return, then click Select. Stop when the Clinqy extension shows in the list. Don't change any other setting."
@@ -601,22 +722,21 @@ struct OnboardingView: View {
     @ObservedObject var dashboardModel: DashboardModel
 
     var body: some View {
-        HStack(spacing: 0) {
-            Sidebar(model: model)
-                .frame(width: 220)
-            Rectangle().fill(Brand.line).frame(width: 1)
-            VStack(alignment: .leading, spacing: 0) {
-                ScrollView {
-                    page
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 36)
-                        .padding(.top, 44)
-                        .padding(.bottom, 24)
-                }
-                .id(model.showingDashboard)
-                if !model.showingDashboard {
-                    Rectangle().fill(Brand.line).frame(height: 1)
-                    Footer(model: model)
+        Group {
+            if model.showingDashboard {
+                DashboardShell(model: dashboardModel, setup: model)
+            } else {
+                HStack(spacing: 0) {
+                    Sidebar(model: model).frame(width: 220)
+                    Rectangle().fill(Brand.line).frame(width: 1)
+                    VStack(alignment: .leading, spacing: 0) {
+                        ScrollView {
+                            page.frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 36).padding(.top, 44).padding(.bottom, 24)
+                        }.id(model.step.rawValue)
+                        Rectangle().fill(Brand.line).frame(height: 1)
+                        Footer(model: model)
+                    }
                 }
             }
         }
@@ -627,10 +747,7 @@ struct OnboardingView: View {
     }
 
     @ViewBuilder private var page: some View {
-        if model.showingDashboard {
-            DashboardContentView(model: dashboardModel)
-        } else {
-            switch model.step {
+        switch model.step {
             case .welcome: WelcomePage()
             case .model: ModelPage(model: model)
             case .permissions: PermissionsPage(model: model)
@@ -638,7 +755,6 @@ struct OnboardingView: View {
             case .keys: KeysPage()
             case .agents: AgentsPage(model: model)
             case .done: DonePage(model: model)
-            }
         }
     }
 }
@@ -656,6 +772,7 @@ private struct Sidebar: View {
             .padding(.bottom, 26)
             ForEach(OnboardingModel.Step.allCases, id: \.rawValue) { s in
                 Button {
+                    model.endProviderEdit()
                     model.refreshConfiguration()
                     model.step = s
                     model.showingDashboard = false
@@ -665,7 +782,10 @@ private struct Sidebar: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .disabled(s.rawValue > model.step.rawValue)
+                .disabled(!OnboardingWindow.isDone && s.rawValue > model.step.rawValue)
+                .accessibilityLabel("Step \(s.rawValue + 1), \(s.title)")
+                .accessibilityValue(rowState(s) == .done ? "Completed" : "")
+                .accessibilityAddTraits(rowState(s) == .current ? .isSelected : [])
             }
             Rectangle().fill(Brand.line).frame(height: 1).padding(.vertical, 12)
             Button { model.showingDashboard = true } label: {
@@ -713,6 +833,7 @@ private struct StepRow: View {
                 Circle().stroke(state == .current ? Color.clear : Brand.text.opacity(state == .done ? 0.5 : 0.18))
                 if state == .done {
                     Image(systemName: "checkmark").font(.system(size: 9, weight: .bold)).foregroundStyle(Brand.green)
+                        .accessibilityHidden(true)
                 } else {
                     Text("\(index)").font(Brand.mono(10.5, .semibold))
                 }
@@ -731,7 +852,9 @@ private struct Footer: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            if model.step != .welcome {
+            if model.editingProvider {
+                Button("Dashboard") { model.showingDashboard = true }.brand().keyboardShortcut(.cancelAction)
+            } else if model.step != .welcome {
                 Button("Back") { model.back() }.brand().keyboardShortcut(.cancelAction)
             }
             Spacer()
@@ -739,10 +862,14 @@ private struct Footer: View {
             case .welcome:
                 Button("Get started") { model.next() }.brand(primary: true).keyboardShortcut(.defaultAction)
             case .model:
-                Button("Save and continue") { model.save(); model.next() }
+                Button(model.editingProvider ? "Save and return" : "Save and continue") {
+                    guard model.save() else { return }
+                    if model.editingProvider { model.showingDashboard = true } else { model.next() }
+                }
                     .brand(primary: true).keyboardShortcut(.defaultAction).disabled(!model.canSave)
             case .done:
-                Button("Open Clinqy") { model.finish() }.brand(primary: true).keyboardShortcut(.defaultAction)
+                Button("Command bar") { model.practice(.commandBar) }.brand()
+                Button("Open chats") { model.finish() }.brand(primary: true).keyboardShortcut(.defaultAction)
             default:
                 if model.step == .agents || model.step == .browser {
                     Button("Skip") { model.next() }.brand()
@@ -776,13 +903,13 @@ private struct WelcomePage: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 88, height: 88).padding(.leading, -8).padding(.bottom, 10)
-            PageTitle(title: "Your cursor’s new buddy.",
-                      text: "Press ⌃⌥ and say what you want. A small blue cursor goes and does it on screen, and hands your pointer back when it’s done.")
+            PageTitle(title: "Meet Clinqy",
+                      text: "Ask a question, draft a reply or give Clinqy a task on your Mac. Use a chat for longer work and the command bar for quick requests.")
             VStack(alignment: .leading, spacing: 16) {
                 Bullet(icon: "cpu", title: "Choose what drives it",
                        text: "A coding CLI you already use, your own API key, or a model running on this Mac.")
-                Bullet(icon: "lock.shield", title: "Grant a few permissions",
-                       text: "So it can see the screen, click and type. It asks before anything you can’t take back.")
+                Bullet(icon: "lock.shield", title: "Choose which permissions to grant",
+                       text: "Screen access lets Clinqy see your windows. Accessibility lets it click and type. You can review these settings later.")
                 Bullet(icon: "safari", title: "Add the browser extension",
                        text: "For exact clicks and typing on web pages. Clinqy can load it for you.")
                 Bullet(icon: "keyboard", title: "Learn the keys",
@@ -816,16 +943,23 @@ private struct ModelPage: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            PageTitle(title: "What should drive Clinqy?",
-                      text: "At each step Clinqy sends a screenshot or the screen’s layout to a model. Pick one; you can change it later.")
-            ForEach([ModelChoice.Group.cli, .api, .local], id: \.rawValue) { group in
-                Text(group.rawValue).font(Brand.mono(11, .semibold)).foregroundStyle(Brand.soft)
-                    .padding(.top, group == .cli ? 0 : 16).padding(.bottom, 6)
-                ForEach(ModelChoice.allCases.filter { $0.group == group }) { c in
-                    ChoiceRow(model: model, choice: c)
-                }
+            PageTitle(title: "Choose your AI",
+                      text: "Use an existing login, API key or server. During screen tasks, Clinqy may send window images and text to this provider.",
+                      bottomPadding: 15)
+            if Provider.isManagedByEnvironment {
+                Text("Your environment selects \(Provider.current.displayName).").font(.callout).padding(.bottom, 8)
             }
-            ChoiceDetail(model: model).padding(.top, 18)
+            Picker("Connection type", selection: Binding(get: { model.choice.group }, set: model.chooseGroup)) {
+                ForEach(ModelChoice.Group.allCases, id: \.self) { group in Text(group.rawValue).tag(group) }
+            }
+            .labelsHidden().pickerStyle(.segmented)
+            .accessibilityLabel("Connection type")
+            .disabled(Provider.isManagedByEnvironment)
+            .padding(.bottom, 12)
+            ForEach(ModelChoice.allCases.filter { $0.group == model.choice.group }) { c in
+                ChoiceRow(model: model, choice: c)
+            }
+            ChoiceDetail(model: model).id(model.choice).padding(.top, 8)
         }
     }
 }
@@ -836,35 +970,42 @@ private struct ChoiceRow: View {
 
     var body: some View {
         let selected = model.choice == choice
-        HStack(spacing: 12) {
-            Image(systemName: selected ? "largecircle.fill.circle" : "circle")
-                .foregroundStyle(selected ? blue : Brand.soft)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(choice.title).font(.system(size: 13, weight: .medium))
-                Text(choice.subtitle).font(.system(size: 11.5)).foregroundStyle(Brand.soft)
+        Button { model.choice = choice } label: {
+            HStack(spacing: 12) {
+                Image(systemName: selected ? "largecircle.fill.circle" : "circle")
+                    .foregroundStyle(selected ? blue : Brand.soft)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(choice.title).font(.system(size: 13, weight: .medium))
+                    Text(choice.subtitle).font(.system(size: 11.5)).foregroundStyle(Brand.soft)
+                }
+                Spacer()
+                if choice.group == .cli { CLIBadge(login: choice.provider.login) }
+                else if choice.keyName != nil, choice.provider.key != nil {
+                    Text(choice.keyManaged ? "From environment" : "Key saved").font(Brand.mono(11)).foregroundStyle(Brand.green)
+                }
             }
-            Spacer()
-            if choice.group == .cli { CLIBadge(found: model.cliPath(choice) != nil, tick: model.tick) }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .card(selected)
+            .contentShape(Rectangle())
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .card(selected)
-        .contentShape(Rectangle())
-        .onTapGesture { model.choice = choice }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .disabled(Provider.isManagedByEnvironment && choice.provider != Provider.current)
         .padding(.bottom, 4)
     }
 }
 
 private struct CLIBadge: View {
-    let found: Bool
-    let tick: Int
+    let login: Provider.Login
 
     var body: some View {
-        Text(found ? "installed" : "not found")
+        Text(login.rawValue)
             .font(Brand.mono(10.5, .medium))
             .padding(.horizontal, 8).padding(.vertical, 3)
-            .background(Capsule().fill(found ? Brand.green.opacity(0.14) : Brand.text.opacity(0.06)))
-            .foregroundStyle(found ? Brand.green : Brand.soft)
+            .background(Capsule().fill(login.ready ? Brand.green.opacity(0.14) : Brand.text.opacity(0.06)))
+            .foregroundStyle(login.ready ? Brand.green : Brand.soft)
     }
 }
 
@@ -893,13 +1034,21 @@ private struct CLIDetail: View {
         let c = model.choice
         if let path = model.cliPath(c) {
             VStack(alignment: .leading, spacing: 8) {
-                Label("Found at \(path)", systemImage: "checkmark.circle.fill").foregroundStyle(Brand.green).font(.system(size: 12.5))
-                if c == .claude && !Provider.isClaudeLoggedIn {
-                    Text("It doesn’t look logged in yet.").font(.system(size: 12.5)).foregroundStyle(.orange)
-                }
+                Label(path, systemImage: "terminal").foregroundStyle(Brand.soft).font(Brand.mono(11.5))
+                    .lineLimit(1).truncationMode(.middle).help(path).textSelection(.enabled)
+                let login = c.provider.login
                 HStack {
-                    Button("Log in in Terminal") { model.runInTerminal(c.install?.login ?? "") }.brand()
-                    Text("Skip this if you’ve already logged in.").font(.system(size: 11.5)).foregroundStyle(Brand.soft)
+                    if login == .signedOut || login == .unknown || c == .agy {
+                        Button("Sign in with Terminal") {
+                            let command = "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+                            model.runInTerminal(command + (c == .claude ? " auth login" : c == .codex ? " login" : ""))
+                        }.brand()
+                    }
+                    if c != .agy {
+                        Button(model.checkingLogin ? "Checking…" : "Recheck login") { model.recheckLogins() }.brand()
+                            .disabled(login == .checking || model.checkingLogin)
+                    }
+                    if !model.checkingLogin { CLIBadge(login: login) }
                 }
             }
         } else if let install = c.install {
@@ -923,15 +1072,20 @@ private struct APIDetail: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("\(model.choice.title) API key").font(.system(size: 12.5, weight: .medium))
-            SecureField(model.choice.keyHint, text: $model.apiKey)
-                .textFieldStyle(.roundedBorder)
+            if model.choice.keyManaged {
+                Text("Using the key from your environment.").font(.callout)
+            } else {
+                SecureField(model.choice.keyHint, text: $model.apiKey).textFieldStyle(.roundedBorder)
+            }
             HStack {
                 if let url = model.choice.keyURL {
                     Button("Get a key") { NSWorkspace.shared.open(URL(string: url)!) }.buttonStyle(.link)
                 }
                 Spacer()
-                Text("Saved only in ~/.config/clinqy/env, readable by you alone.")
-                    .font(.system(size: 11.5)).foregroundStyle(Brand.soft)
+                if !model.choice.keyManaged {
+                    Text("Saved only in ~/.config/clinqy/env, readable by you alone.")
+                        .font(.system(size: 11.5)).foregroundStyle(Brand.soft)
+                }
             }
         }
     }
@@ -947,11 +1101,18 @@ private struct LocalDetail: View {
             Text("Server address").font(.system(size: 12.5, weight: .medium))
             TextField(model.choice == .ollama ? "http://localhost:11434/v1" : "https://api.groq.com/openai/v1", text: $model.baseURL)
                 .textFieldStyle(.roundedBorder)
+            if let issue = model.addressIssue, !model.baseURL.isEmpty {
+                Text(issue).font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            }
             if model.choice == .compatible {
                 Text("API key").font(.system(size: 12.5, weight: .medium))
-                SecureField("Optional", text: $model.apiKey).textFieldStyle(.roundedBorder)
+                if model.choice.keyManaged { Text("Using the key from your environment.").font(.callout) }
+                else { SecureField("Optional", text: $model.apiKey).textFieldStyle(.roundedBorder) }
             } else {
-                Button("Pull the model in Terminal") { model.runInTerminal("ollama pull \(model.localModel)") }.brand()
+                Button("Pull the model in Terminal") {
+                    let id = model.localModel.trimmingCharacters(in: .whitespacesAndNewlines)
+                    model.runInTerminal("ollama pull '" + id.replacingOccurrences(of: "'", with: "'\\''") + "'")
+                }.brand().disabled(!model.canSave)
             }
         }
     }
@@ -962,15 +1123,15 @@ private struct TestRow: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            Button(model.test == .running ? "Testing…" : "Test connection") { model.runTest() }
+            Button(model.test == .running ? "Testing…" : "Save and test") { model.runTest() }
                 .brand()
-                .disabled(!model.canSave || model.test == .running)
+                .fixedSize().disabled(!model.canSave || model.test == .running || model.checkingLogin)
             switch model.test {
-            case .idle: Text("Sends one short request.").font(.system(size: 11.5)).foregroundStyle(Brand.soft)
+            case .idle: Text("Switches to \(model.choice.title) and sends one short request.").font(.system(size: 11.5)).foregroundStyle(Brand.soft)
             case .running: ProgressView().controlSize(.small)
             case .passed(let s): Label(s, systemImage: "checkmark.circle.fill").foregroundStyle(Brand.green).font(.system(size: 12))
             case .failed(let s): Label(s, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                .font(.system(size: 12)).lineLimit(3)
+                .font(.system(size: 12)).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
             }
         }
     }
@@ -985,12 +1146,28 @@ private struct PermissionsPage: View {
         let _ = model.tick
         VStack(alignment: .leading, spacing: 0) {
             PageTitle(title: "Let Clinqy see and use your Mac",
-                      text: "Click Turn on, then switch Clinqy on in the System Settings page that opens. This page updates by itself. Nothing leaves your Mac except what goes to the model you chose.")
+                      text: "Choose Turn on, then allow Clinqy in System Settings. This page refreshes automatically. Voice permissions are optional for typed requests.")
             ForEach(model.perms) { p in PermRow(model: model, perm: p) }
+            if DesktopLaunch.isPreview {
+                HStack(spacing: 10) {
+                    Text("If several copies of Clinqy are installed, select this preview in System Settings.")
+                        .font(.system(size: 12)).foregroundStyle(Brand.soft)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    Button("Show in Finder") {
+                        NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
+                    }.brand().fixedSize()
+                        .accessibilityLabel("Show this Clinqy preview in Finder")
+                        .help(Bundle.main.bundlePath)
+                }
+                .padding(.top, 8)
+            }
             HStack(spacing: 10) {
                 Image(systemName: "arrow.clockwise").foregroundStyle(Brand.soft)
                 Text("Just turned on Screen Recording? It works after a restart.").font(.system(size: 12)).foregroundStyle(Brand.soft)
                 Button("Restart Clinqy") { model.relaunch() }.brand()
+                    .disabled(model.isRunning())
+                    .help(model.isRunning() ? "Finish or stop your task before restarting." : "Reopen this copy of Clinqy.")
             }
             .padding(.top, 14)
         }
@@ -1011,7 +1188,10 @@ private struct PermRow: View {
                 Text(perm.why).font(.system(size: 11.5)).foregroundStyle(Brand.soft)
             }
             Spacer()
-            if !ok { Button("Turn on") { model.open(perm) }.brand() }
+            if !ok {
+                Button("Turn on") { model.open(perm) }.brand()
+                    .accessibilityLabel("Turn on \(perm.id)")
+            }
         }
         .padding(.vertical, 9)
         .padding(.horizontal, 12)
@@ -1030,22 +1210,30 @@ private struct BrowserPage: View {
         VStack(alignment: .leading, spacing: 0) {
             PageTitle(title: "Add the browser extension",
                       text: "With it, Clinqy reads web pages exactly and clicks and types in the right place, even inside embedded forms. It only talks to Clinqy on this Mac. Chrome, Arc, Brave and Edge can load it.")
-            ConnectedBadge(connected: model.extensionConnected).padding(.bottom, 16)
+            ConnectedBadge(connection: model.extensionConnection).padding(.bottom, 16)
             AutoLoadCard(model: model).padding(.bottom, 14)
+            if let issue = model.extensionIssue {
+                Label(issue, systemImage: "exclamationmark.triangle")
+                    .font(.callout).foregroundStyle(.orange).padding(.bottom, 12)
+            }
             ManualCard(model: model)
         }
-        .onAppear { model.prepareExtension() }
     }
 }
 
 private struct ConnectedBadge: View {
-    let connected: Bool
+    let connection: BrowserBridge.ExtensionConnection
 
     var body: some View {
-        Label(connected ? "Extension connected. You’re done here." : "Not connected yet. Use either way below.",
-              systemImage: connected ? "checkmark.circle.fill" : "hourglass")
+        let status: (text: String, icon: String, color: Color) = switch connection {
+        case .ready: ("Extension connected.", "checkmark.circle.fill", Brand.green)
+        case .identifying: ("Checking the extension build…", "hourglass", Brand.soft)
+        case .outdated: ("Reload the extension in the browser. Disable the old copy before loading from a different folder.", "exclamationmark.triangle", .orange)
+        case .disconnected: ("Extension disconnected. Choose how to add it below.", "hourglass", Brand.soft)
+        }
+        Label(status.text, systemImage: status.icon)
             .font(Brand.mono(11.5, .medium))
-            .foregroundStyle(connected ? Brand.green : Brand.soft)
+            .foregroundStyle(status.color)
     }
 }
 
@@ -1069,7 +1257,7 @@ private struct AutoLoadCard: View {
                     }
                     Button(model.autoLoad == .working ? "Working…" : "Let Clinqy do it") { model.letClinqyLoadExtension() }
                         .brand(primary: true)
-                        .disabled(!model.canAutoLoad || model.autoLoad == .working || model.extensionConnected)
+                        .disabled(!model.canAutoLoad || model.autoLoad == .working || model.extensionConnection != .disconnected)
                 }
                 if !model.canAutoLoad {
                     Text(model.browsers.isEmpty ? "No Chrome, Arc, Brave or Edge on this Mac."
@@ -1102,7 +1290,7 @@ private struct ManualCard: View {
                             ForEach(model.browsers) { b in Button(b.name) { model.openExtensionsPage(b) }.brand() }
                         }
                     }
-                    NumberedStep(n: 2, text: "Click Load unpacked. In the window that opens, press ⌘⇧G, paste (the folder’s path is already copied) and press Return.") {
+                    NumberedStep(n: 2, text: "Copy the folder path below. Click Load unpacked, press ⌘⇧G, paste the path and press Return.") {
                         Button("Copy path, show folder") { model.revealExtension() }.brand()
                     }
                     NumberedStep(n: 3, text: "Click Select. Clinqy appears in your extensions, and the line at the top of this page turns green.") {
@@ -1244,21 +1432,32 @@ private struct AgentRow: View {
 
 private struct DonePage: View {
     @ObservedObject var model: OnboardingModel
+    @State private var examples = false
 
     var body: some View {
         let _ = model.tick
         VStack(alignment: .leading, spacing: 0) {
-            PageTitle(title: "You’re set. Try it.",
-                      text: "Clinqy lives in your menu bar. Open Clinqy below, or press ⌃⌥ anywhere, and ask for something.")
+            PageTitle(title: "Try Clinqy",
+                      text: "Open chats to keep working with an assistant. For quick tasks, use the command bar from your menu bar or keyboard shortcut.")
             VStack(alignment: .leading, spacing: 8) {
-                Status(ok: Provider.current.cliPath != nil || !Provider.current.isCLI, text: "Model: \(ModelChoice.from(Provider.current).title)")
+                let provider = Provider.current
+                let configured = provider.isConfigured
+                Status(ok: configured, text: ModelChoice.from(provider).title +
+                       (configured ? " · Selected" : provider.isCLI ? " · " + provider.login.rawValue : " · Set up in Model"))
                 Status(ok: Permissions.allGranted, text: Permissions.allGranted ? "Permissions on" : "Some permissions are still off")
                 Status(ok: model.extensionConnected, text: model.extensionConnected ? "Browser extension connected" : "Browser extension not connected (optional)")
             }
-            Text("Things to try").font(Brand.mono(11, .semibold)).foregroundStyle(Brand.soft).padding(.top, 26).padding(.bottom, 8)
-            ForEach(["where’s the brightness setting?", "open example.com and tell me what it’s about", "add a reminder to call Raj tomorrow"], id: \.self) {
-                Text("“\($0)”").font(Brand.mono(12.5)).padding(.vertical, 3)
-            }
+            HStack(spacing: 12) {
+                Button("Try local examples") { examples = true }.brand()
+                Text("Rotate a cube or explore a chart without contacting a model.")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }.padding(.top, 18)
+                .sheet(isPresented: $examples) {
+                    WorkspaceExamples { mode, prompt in model.practice(.example(mode, prompt)) }
+                }
+            SetupPractice { item in model.practice(.schedule(item)) }
+                .padding(.top, 20)
+
         }
     }
 }

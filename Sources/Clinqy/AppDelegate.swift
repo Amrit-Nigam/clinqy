@@ -9,6 +9,12 @@ import ServiceManagement
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
+    private(set) var companion: CompanionCenter?
+    private var companionEnabled: Bool {
+        ProcessInfo.processInfo.environment["CLINQY_COMPANION"].map { $0 == "1" }
+            ?? (UserDefaults.standard.object(forKey: "clinqy.companion.enabled") as? Bool)
+            ?? Self.localPreview
+    }
     private var backgroundMenuItem: NSMenuItem?
     private var notificationsMenuItem: NSMenuItem?
     private var onboarding: OnboardingWindow?
@@ -28,15 +34,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Test-mode background app requests waiting for the main agent (kept out of the task store, like test runs).
     private var queuedTestRequests: [(request: String, provider: Provider?, receipt: String?)] = []
     private var newRequestTarget = RequestTarget()
+    private var selectionGeneration = UUID()
+    private var editTarget: DictationTarget?
+    private var quickEditor: QuickEditController?
     private var queuedNativeTargets: [UUID: RequestTarget] = [:]
     private var panel: CommandPanel!
     private var island: IslandPanel!
     private var resultPanel: ResultPanel!
+    private lazy var workspace = WorkspaceController(model: .shared)
+    private var workspaceRuntime: WorkspaceRuntime!
+    private let playbackMonitor = PlaybackMonitor()
+    private var playbackItem: NSMenuItem?
+    private var notchEnabled: Bool { !PlaybackMode.enabled && !UserDefaults.standard.bool(forKey: "hideChatNotch") }
     private var hotKey: HotKey?
     private var talkHotKey: PushToTalkHotKey?
     /// fn+⌃: plain dictation. Hold and speak (or tap to start, tap to stop); the words are typed where the cursor is.
     private var dictateHotKey: HotKey?
     private var dictating = false
+    private var dictationTarget: DictationTarget?
     private var dictateStarted: Date?
     private var openMenuItem: NSMenuItem?
     private var talkMenuItem: NSMenuItem?
@@ -45,11 +60,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var holdToTalk = false
     private let overlay = AnnotationOverlay()
     /// The current request was spoken (so a follow-up can be spoken too).
-    private var voiceRun = false
+    private var spokenTask: UUID?
+    private var submittingSpeech = false
     /// The mic is open for a follow-up after a finished task ("now email that to Rahul").
     private var followUpOpen = false
 
     func applicationWillTerminate(_ notification: Notification) {
+        playbackMonitor.stop()
+        LiveCompanion.shared.close()
         defer { TaskPowerAssertions.shared.shutdown() }
         // Nothing of Clinqy's hidden screen may land on the user's when it goes with the app.
         ControlSocket.stop()
@@ -60,16 +78,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         BrowserJobs.shared.shutdown()
         ChromeWorker.shared.shutdown()
         AgentScreen.quit()
+        WorkspaceModel.shared.flush()
         Persist.flush()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
-        if OnboardingWindow.isDone { showDashboard() } else { showOnboarding() }
+        if OnboardingWindow.isDone { showLaunchDestination(reopening: true) } else { showOnboarding() }
         return true
     }
 
+    private func showLaunchDestination(reopening: Bool) {
+        guard !Safety.screenLocked else { return }
+        switch WorkspaceLaunch.current {
+        case .today: workspace.showToday()
+        case .chats: workspace.show()
+        case .dashboard: showDashboard()
+        case .menu:
+            // A deliberate Finder reopen should still give the user a way back to settings.
+            if reopening { showDashboard() }
+        }
+    }
+
+    @discardableResult
+    func openDashboardShortcut(_ key: WorkspaceShortcut, text: String) -> Bool {
+        guard !Safety.screenLocked, Voice.shared.draftOwner == nil else { return false }
+        if key == .schedule, let draft = workspace.scheduleDraft {
+            workspace.showSchedules(draft: draft)
+            return true
+        }
+        return workspace.open(key, text: text)
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        playbackMonitor.start()
         buddy = Buddy()
+        GuideController.shared.buddy = buddy
         agent = Agent(buddy: buddy)
         agent.enqueueNewRequest = { [weak self] text in self?.enqueueNewRequest(text) ?? false }
         // Native app names on this Mac decide whether a background request may become an isolated browser job.
@@ -100,7 +143,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             return true // A failed background dispatch never falls through to native foreground input.
         }
-        voice = Voice()
+        voice = Voice.shared
+        let workspaceEvents = NSWorkspace.shared.notificationCenter
+        DistributedNotificationCenter.default().publisher(for: Notification.Name("com.apple.screenIsLocked"))
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.companion?.suspend()
+                MacPermissionGuide.shared.dismiss()
+                Agent.expireConnectionApprovals()
+                DailyBriefCenter.shared.suspend()
+                LiveCompanion.shared.close()
+                ScreenTextController.shared.close()
+                ReplySpeaker.shared.stop()
+                self?.voice.abort()
+                GuideController.shared.close()
+                DictationReview.shared.close()
+                self?.discardQuickEdit()
+                self?.agent.interruptDesktopForLock()
+            }.store(in: &cursorStateObservers)
+        Publishers.MergeMany([NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification,
+                              NSWorkspace.screensDidSleepNotification].map { workspaceEvents.publisher(for: $0) })
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.companion?.suspend()
+                MacPermissionGuide.shared.dismiss()
+                Agent.expireConnectionApprovals()
+                DailyBriefCenter.shared.suspend()
+                LiveCompanion.shared.close()
+                ScreenTextController.shared.close()
+                ReplySpeaker.shared.stop()
+                self?.voice.abort()
+                if DictationReview.shared.isWindowLoaded { DictationReview.shared.close() }
+                self?.discardQuickEdit()
+            }.store(in: &cursorStateObservers)
+        ReplySpeaker.shared.microphoneBusy = { [weak self] in
+            guard let voice = self?.voice else { return false }
+            return voice.busy
+        }
         Publishers.MergeMany([
             BrowserJobs.shared.objectWillChange.eraseToAnyPublisher(),
             BrowserBridge.shared.$pageCursorVisible.map { _ in () }.eraseToAnyPublisher(),
@@ -127,12 +206,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         terminateSignal.resume()
         // A background run's notifications: answered there, or tapped to come here.
         Notifier.start()
+        Notifier.onSaved = { [weak self] id in
+            guard let self, !Safety.screenLocked else { return }
+            let note = self.workspace.model.saved.reminders.first { $0.reminderID == id }
+            self.workspace.showSaved(note.map { SavedDraft(text: $0.text, origin: $0.origin, original: $0) })
+        }
+        SavedReminders.shared.start()
+        NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { _ in SavedReminders.shared.refresh() }.store(in: &cursorStateObservers)
         Telegram.shared.agent = agent
+        Telegram.shared.desktopLocked = { Safety.screenLocked }
+        Telegram.shared.answerText = WorkspaceTextReply.telegram
+        Telegram.shared.captureNote = { text, key in
+            WorkspaceModel.shared.saved.capture(text, origin: .telegram, remoteKey: key)
+        }
+        Telegram.shared.transcribeNote = TelegramVoiceNote.transcribe
         Telegram.shared.submitBrowserTask = { request, files, id in
             BrowserJobs.shared.submit(request, files: files, taskID: id,
                 browser: BrowserTaskRouting.browser(in: request) ?? BrowserJobs.shared.running.compactMap(\.browser).first) != nil
         }
         Telegram.shared.cancelBrowserTask = { BrowserJobs.shared.cancel($0) }
+        Telegram.shared.bindWorkspace(workspace)
         Telegram.shared.start()
         // Switching to an app whose windows are on the hidden screen gets the user a window they can see.
         Background.onBusyApp = { [weak self] text in self?.buddy.bubble(text, for: 4) }
@@ -154,7 +249,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         enableOpenAtLogin()
         _ = Self.cliToken   // written now, so the clinqy command can read it before its first link
         startControlSocket()
-        linkCommand()
+        if !Self.localPreview { linkCommand() }
         installEditMenu()
         dismissOnOutsideClick()
         Brain.prewarm()
@@ -178,7 +273,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let item = self?.updateMenuItem else { return }
             item.title = Updater.shared.available.map { "Update to Clinqy \($0.version)…" } ?? "Check for Updates…"
         }
-        Updater.shared.start()
+        if !Self.localPreview { Updater.shared.start() }
         // First launch of a downloaded copy: walk through setup. A Mac that already has settings skips it.
         if !OnboardingWindow.isDone {
             if FileManager.default.fileExists(atPath: Config.fileURL.path) {
@@ -188,37 +283,88 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         Clipboard.start()
+        workspaceRuntime = WorkspaceRuntime(main: agent, controller: workspace)
+        DailyBriefCenter.shared.start()
+        island.chatNotchFrame = { [weak self] in self?.workspace.notchFrame }
+        workspace.onNotchFrameChange = { [weak self] in
+            if let island = self?.island, island.isVisible { island.reposition() }
+        }
+        agent.addressWorkspace = { [weak self] in self?.workspaceRuntime.address($0) ?? false }
+        WorkspaceModel.shared.openSettings = { [weak self] in self?.showSettings() }
+        if notchEnabled { workspace.startNotch() }
         startScheduler()
 
+        TaskStore.shared.recoveryBlock = { [weak self] item in
+            guard let self else { return "Clinqy is shutting down." }
+            if let problem = Telegram.shared.recoveryIssue(item) { return problem }
+            if let id = item.workspaceID {
+                guard let thread = WorkspaceModel.shared.thread(id), !thread.archived else {
+                    return "Unarchive the original chat to continue this task."
+                }
+                if thread.busy { return "Wait for the current request in this chat to finish." }
+            }
+            if item.scheduledReply != nil {
+                return self.workspaceRuntime.hasTextCapacity ? nil : "Wait for a reply slot to become available."
+            }
+            if Recorder.shared.isRecording { return "Finish recording before continuing this task." }
+            if !item.background, Safety.screenLocked { return "Unlock the Mac to continue this task." }
+            if item.source == .telegram { return nil } // Telegram queues its own desktop work.
+            let browser = item.background && !self.agent.dryRun && BackgroundRouting.lane(for: item.request) == .browserJob
+                && BackgroundRouting.existingApplication(in: item.request) == nil && !self.isScheduledTask(item)
+            if !browser && self.agent.isRunning { return "Wait for the current Mac task to finish." }
+            if item.background && TaskStore.shared.activeBackground.count >= TaskStore.shared.backgroundLimit {
+                return "Wait for a background task to finish."
+            }
+            return nil
+        }
         TaskStore.shared.onReady = { [weak self] id in
             guard let self, let item = TaskStore.shared.record(id) else { return }
-            if item.background, item.source != .telegram, BackgroundRouting.lane(for: item.request) == .browserJob {
-                _ = BrowserJobs.shared.submit(item.request, files: item.files.map { URL(fileURLWithPath: $0) }, taskID: id, reviewed: true)
+            if item.workspaceID != nil {
+                self.workspaceRuntime.start(item, reviewed: true)
+                return
+            }
+            if item.source == .telegram { Telegram.shared.startQueued(id, reviewed: true); return }
+            if self.isScheduledTask(item) { self.startScheduledTask(id, reviewed: true); return }
+            if item.background, !self.agent.dryRun, BackgroundRouting.lane(for: item.request) == .browserJob,
+               BackgroundRouting.existingApplication(in: item.request) == nil {
+                if BrowserJobs.shared.submit(item.request, files: item.files.map { URL(fileURLWithPath: $0) }, taskID: id, reviewed: true) == nil {
+                    TaskStore.shared.update(id, state: .failed, stage: "Couldn’t queue the browser task. Review available task slots.")
+                }
                 return
             }
             guard !self.agent.isRunning else { return }
-            if item.source == .telegram { Telegram.shared.startQueued(id, reviewed: true) }
-            else if self.isScheduledTask(item) { self.startScheduledTask(id, reviewed: true) }
-            else if TaskStore.shared.start(id, explicitlyReviewed: true) {
-                if item.background, BackgroundRouting.existingApplication(in: item.request) != nil {
-                    self.agent.targetApp = nil
-                    self.agent.selectedText = nil
-                    self.agent.copied = nil
-                    self.agent.annotation = nil
-                    self.agent.continuation = nil
-                }
+            if TaskStore.shared.start(id, explicitlyReviewed: true) {
+                // Never inherit an unrelated selection, clipboard or correction from the command bar.
+                self.agent.targetApp = nil
+                self.agent.selectedText = nil
+                self.agent.copied = nil
+                self.agent.annotation = nil
+                self.agent.continuation = nil
                 self.agent.selectedFiles = item.files.map { URL(fileURLWithPath: $0) }
                 self.agent.submit(item.request, background: item.background, taskID: id)
             }
         }
+        LiveCompanion.shared.buddy = buddy
+        LiveCompanion.shared.canControl = { [weak self] in
+            guard let self else { return false }
+            return !self.agent.isRunning && !self.agent.dryRun && !Recorder.shared.isRecording &&
+                ReviewCenter.shared.pending == nil && !Background.active && !Background.always
+        }
         agent.onStart = { [weak self] in
+            LiveCompanion.shared.close()
             guard let self else { return }
+            if self.voice.isFollowUp {
+                self.voice.abort()
+                self.followUpOpen = false
+            }
+            self.spokenTask = self.submittingSpeech ? self.agent.taskRecordID : nil
+            if self.spokenTask != nil { ReplySpeaker.shared.stop() }
             self.superviseMainRun()
             self.setStatusIcon(running: true, background: self.agent.runBackground)
             StepUndo.shared.clear()
             // Keystrokes must reach the target app, and clicks must not land on our windows.
             self.panel.orderOut(nil)
-            self.island.show()
+            if !self.notchEnabled || TaskStore.shared.record(self.agent.taskRecordID)?.workspaceID == nil { self.island.show() }
         }
         agent.onFinish = { [weak self] answer, ok in
             guard let self else { return }
@@ -226,24 +372,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             DispatchQueue.main.async { [weak self] in self?.startNextNativeRequest() }
             UI.cancelReview()
             self.setStatusIcon(running: false)
-            self.island.show(for: 4.5)
+            if self.notchEnabled, TaskStore.shared.record(self.agent.taskRecordID)?.workspaceID != nil { self.island.hide() }
+            else { self.island.show(for: 4.5) }
+            let spoken = self.spokenTask != nil && self.spokenTask == self.agent.taskRecordID
+            self.spokenTask = nil
             // Stopped by the user: bring the bar back so they can say what to do differently ("no, the other one").
-            if !ok, answer == "Stopped", !self.agent.isTest, !self.agent.runBackground, !self.voiceRun {
+            if !ok, answer == "Stopped", !self.agent.isTest, !self.agent.runBackground, !spoken {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
                     guard let self, !self.agent.isRunning, !self.panel.isVisible, !Recorder.shared.isRecording else { return }
                     self.panel.showCentered()
                 }
             }
-            let spoken = self.voiceRun
-            self.voiceRun = false
-            if spoken, ok, !self.agent.isTest { self.listenForFollowUp() }
+            guard spoken, ok, !self.agent.isTest, !Safety.screenLocked,
+                  let entry = self.agent.finishedHistoryEntry, let id = self.agent.taskRecordID,
+                  let record = TaskStore.shared.record(id), record.source == .mac, record.workspaceID == nil else { return }
+            let next = { [weak self] in self?.listenForFollowUp(to: entry, task: id) }
+            if self.agent.usedConnectionContext || !ReplySpeaker.shared.play(entry.answer, source: "answer", automatic: true, finished: { next() }) {
+                next()
+            }
         }
         // Paused for the user's input: bring the bar up with the question; hide it again once answered.
         agent.onQuestion = { [weak self] in
             guard let self else { return }
             self.superviseMainQuestion()
             // A background run asks through a notification instead: the bar would take the user's focus.
-            if self.agent.runBackground { self.island.show(); return }
+            if self.agent.runBackground {
+                if !self.notchEnabled || TaskStore.shared.record(self.agent.taskRecordID)?.workspaceID == nil { self.island.show() }
+                return
+            }
             if self.panel.isVisible && self.agent.newTaskMode { return }
             self.agent.newTaskMode = false
             self.panel.showCentered()
@@ -261,10 +417,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.buddy.mood = .idle
             if self.dictating {
                 self.dictating = false
+                self.dictateStarted = nil
                 self.island.hide()
                 self.typeDictation(text)
                 return
             }
+            self.submittingSpeech = true
+            defer { self.submittingSpeech = false }
             let followUp = self.followUpOpen
             self.followUpOpen = false
             // A spoken reply to a question answers it; while working it steers; otherwise it's a new request.
@@ -278,7 +437,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.agent.continuation = nil
                 self.island.hide()
             } else {
-                self.voiceRun = true
                 self.agent.submit(text)
             }
         }
@@ -286,6 +444,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self else { return }
             self.followUpOpen = false
             self.dictating = false
+            self.dictationTarget = nil
+            self.dictateStarted = nil
             if !self.agent.isRunning { self.agent.continuation = nil }
             self.buddy.mood = .idle
             self.island.hide()
@@ -294,31 +454,68 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         statusItem.button?.image = NSImage(systemSymbolName: "cursorarrow.rays", accessibilityDescription: "Clinqy")
         let menu = NSMenu()
-        openMenuItem = menu.addItem(withTitle: "Open Clinqy", action: #selector(togglePanel), keyEquivalent: "")
-        talkMenuItem = menu.addItem(withTitle: "Talk", action: #selector(toggleMic), keyEquivalent: "")
-        menu.addItem(withTitle: "Dashboard…", action: #selector(showDashboard), keyEquivalent: "")
-        menu.addItem(withTitle: "Circle Something…", action: #selector(startCircling), keyEquivalent: "")
-        menu.addItem(withTitle: "Set Up Clinqy…", action: #selector(showOnboarding), keyEquivalent: "")
-        menu.addItem(withTitle: "Check Permissions…", action: #selector(checkPermissions), keyEquivalent: "")
-        menu.addItem(withTitle: "Edit Memory…", action: #selector(openMemory), keyEquivalent: "")
-        menu.addItem(withTitle: "Applications…", action: #selector(showApplications), keyEquivalent: "")
-        menu.addItem(withTitle: "Job Profile…", action: #selector(openProfile), keyEquivalent: "")
-        menu.addItem(withTitle: "Tasks & Recovery…", action: #selector(showTasks), keyEquivalent: "")
-        menu.addItem(withTitle: "Sign In to Worker Chrome…", action: #selector(workerLogin), keyEquivalent: "")
-        menu.addItem(withTitle: "Finish Worker Chrome Sign-in", action: #selector(finishWorkerLogin), keyEquivalent: "")
-        menu.addItem(withTitle: "Stats…", action: #selector(showStats), keyEquivalent: "")
-        let schedules = NSMenuItem(title: "Schedules", action: nil, keyEquivalent: "")
-        let schedulesMenu = NSMenu()
-        schedulesMenu.delegate = self   // rebuilt each time it opens
-        schedules.submenu = schedulesMenu
-        menu.addItem(schedules)
-        menu.addItem(withTitle: "Tidy Memory", action: #selector(tidyMemory), keyEquivalent: "")
+        @discardableResult
+        func entry(_ title: String, _ symbol: String, _ action: Selector, in parent: NSMenu) -> NSMenuItem {
+            let item = parent.addItem(withTitle: title, action: action, keyEquivalent: "")
+            item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+            item.target = self
+            return item
+        }
+        func group(_ name: String, _ symbol: String, in parent: NSMenu) -> NSMenu {
+            let item = parent.addItem(withTitle: name, action: nil, keyEquivalent: "")
+            item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+            let children = NSMenu(title: name)
+            item.submenu = children
+            return children
+        }
+        if Self.localPreview { menu.addItem(.sectionHeader(title: "Clinqy · Local preview")) }
+        openMenuItem = entry("Open Clinqy", "cursorarrow.rays", #selector(togglePanel), in: menu)
+        talkMenuItem = entry("Voice Command", "mic", #selector(toggleMic), in: menu)
+        entry("Live Companion…", "waveform.and.magnifyingglass", #selector(showLive), in: menu)
+        entry("Talk Without Actions…", "waveform", #selector(showConversation), in: menu)
         menu.addItem(.separator())
-        let dry = menu.addItem(withTitle: "Dry Run (show, don't act)", action: #selector(toggleDryRun(_:)), keyEquivalent: "")
+        if companionEnabled { entry("Explore JS/TS Project…", "terminal", #selector(showProject), in: menu) }
+        entry("Today…", "sun.max", #selector(showToday), in: menu)
+        entry("Chats & Agents…", "bubble.left.and.bubble.right", #selector(showWorkspace), in: menu)
+        entry("Find in Clinqy…", "magnifyingglass", #selector(findInClinqy), in: menu)
+        let schedulesMenu = group("Schedules", "calendar", in: menu)
+        schedulesMenu.delegate = self
+        entry("Tasks & Recovery…", "checklist", #selector(showTasks), in: menu)
+        menu.addItem(.separator())
+        entry("Read from Screen…", "text.viewfinder", #selector(readScreen), in: menu)
+        entry("Guide Me…", "cursorarrow.click", #selector(showGuide), in: menu)
+        entry("Circle Something…", "pencil.tip.crop.circle", #selector(startCircling), in: menu)
+        menu.addItem(.separator())
+        entry("Dashboard…", "square.grid.2x2", #selector(showDashboard), in: menu)
+        let playback = group("Playback Mode", "play.tv", in: menu)
+        playbackItem = playback.supermenu?.items.first { $0.submenu === playback }
+        for option in PlaybackMode.Preference.allCases {
+            let item = playback.addItem(withTitle: option.title, action: #selector(choosePlayback(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = option.rawValue
+        }
+        updatePlaybackMenu()
+        playbackMonitor.changed = { [weak self] in self?.applyPlaybackMode() }
+        let preferences = group("Preferences", "slider.horizontal.3", in: menu)
+        entry("Voice & Playback…", "speaker.wave.2", #selector(showVoice), in: preferences)
+        entry("Interactive Notch", "menubar.rectangle", #selector(toggleChatNotch(_:)), in: preferences).state = UserDefaults.standard.bool(forKey: "hideChatNotch") ? .off : .on
+        let memory = group("Memory & Profile", "person.crop.circle", in: menu)
+        entry("Edit Memory…", "note.text", #selector(openMemory), in: memory)
+        entry("Tidy Memory", "sparkles", #selector(tidyMemory), in: memory)
+        memory.addItem(.separator())
+        entry("Job Profile…", "person.text.rectangle", #selector(openProfile), in: memory)
+        entry("Applications…", "briefcase", #selector(showApplications), in: memory)
+        entry("Stats…", "chart.bar", #selector(showStats), in: memory)
+        let automation = group("Background & Browser", "macwindow.on.rectangle", in: menu)
+        entry("Show Background Work", "rectangle.on.rectangle", #selector(showBackgroundWork), in: automation)
+        let dry = entry("Dry Run (show, don't act)", "eye", #selector(toggleDryRun(_:)), in: automation)
         dry.state = agent.dryRun ? .on : .off
-        let background = menu.addItem(withTitle: "Work in the Background", action: #selector(toggleBackground(_:)), keyEquivalent: "")
+        let background = entry("Work in the Background", "rectangle.stack", #selector(toggleBackground(_:)), in: automation)
         background.state = Background.always ? .on : .off
         backgroundMenuItem = background
+        automation.addItem(.separator())
+        entry("Sign In to Worker Chrome…", "person.badge.key", #selector(workerLogin), in: automation)
+        entry("Finish Worker Chrome Sign-in", "checkmark.circle", #selector(finishWorkerLogin), in: automation)
         // The Dashboard has the same switch.
         NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
@@ -327,16 +524,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         background.toolTip = "Choose an open app in the command bar to work in its existing window. General web tasks use the browser setting in Dashboard."
-        let notes = menu.addItem(withTitle: "Notifications", action: #selector(toggleNotifications(_:)), keyEquivalent: "")
+        let notes = entry("Notifications", "bell", #selector(toggleNotifications(_:)), in: preferences)
         notes.state = NotificationPolicy.enabled ? .on : .off
         notes.toolTip = "Banners when a background task finishes or needs you. Off: questions stay answerable in Clinqy and Telegram."
         notificationsMenuItem = notes
-        menu.addItem(withTitle: "Show Background Work", action: #selector(showBackgroundWork), keyEquivalent: "")
-        menu.addItem(withTitle: "Telegram…", action: #selector(setUpTelegram), keyEquivalent: "")
-        let follow = menu.addItem(withTitle: "Follow My Cursor", action: #selector(toggleFollowCursor(_:)), keyEquivalent: "")
+        entry("Connections…", "link", #selector(showConnections), in: menu)
+        entry("Telegram…", "paperplane", #selector(showTelegram), in: menu)
+        let pauseTelegram = entry("Pause Telegram", "pause.circle", #selector(pauseRemoteAccess), in: menu)
+        Telegram.shared.$access.combineLatest(Telegram.shared.$configured).sink { [weak pauseTelegram] mode, configured in
+            pauseTelegram?.isHidden = mode == .paused || !configured
+        }.store(in: &cursorStateObservers)
+        let follow = entry("Follow My Cursor", "cursorarrow", #selector(toggleFollowCursor(_:)), in: preferences)
         follow.state = buddy.followsMouse ? .on : .off
         let language = NSMenuItem(title: "Voice Language", action: nil, keyEquivalent: "")
         let languages = NSMenu()
+        languages.delegate = self
         for (code, name) in SpeechModel.languages {
             let item = languages.addItem(withTitle: name, action: #selector(setVoiceLanguage(_:)), keyEquivalent: "")
             item.representedObject = code
@@ -344,18 +546,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             item.state = SpeechModel.language == code ? .on : .off
         }
         language.submenu = languages
-        menu.addItem(language)
-        let login = menu.addItem(withTitle: "Open at Login", action: #selector(toggleOpenAtLogin(_:)), keyEquivalent: "")
-        login.state = SMAppService.mainApp.status == .enabled ? .on : .off
-        updateMenuItem = menu.addItem(withTitle: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "")
-        menu.addItem(withTitle: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        for item in menu.items where item.action != #selector(NSApplication.terminate(_:)) { item.target = self }
+        language.image = NSImage(systemSymbolName: "globe", accessibilityDescription: nil)
+        preferences.addItem(language)
+        preferences.addItem(.separator())
+        entry("Check Permissions…", "lock.shield", #selector(checkPermissions), in: preferences)
+        if !Self.localPreview {
+            let login = entry("Open at Login", "power", #selector(toggleOpenAtLogin(_:)), in: preferences)
+            login.state = SMAppService.mainApp.status == .enabled ? .on : .off
+            updateMenuItem = entry("Check for Updates…", "arrow.down.circle", #selector(checkForUpdates), in: preferences)
+        }
+        menu.addItem(.separator())
+        entry("Set Up Clinqy…", "wand.and.stars", #selector(showOnboarding), in: menu)
+        menu.addItem(withTitle: "Quit Clinqy", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         statusItem.menu = menu
         self.menu = menu
+        if companionEnabled { installCompanion(menu) }
 
         configureHotKeys()
 
-        if !CommandLine.arguments.contains("--background-launch"), !Permissions.allGranted {
+        if !companionEnabled, !CommandLine.arguments.contains("--background-launch"), !Permissions.allGranted {
             Permissions.requestMissing()
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.checkPermissions() }
         }
@@ -367,7 +576,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         #endif
         if OnboardingWindow.isDone, !CommandLine.arguments.contains("--background-launch") {
-            DispatchQueue.main.async { [weak self] in self?.showDashboard() }
+            DispatchQueue.main.async { [weak self] in self?.showLaunchDestination(reopening: false) }
         }
     }
 
@@ -408,7 +617,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             switch items.first(where: { $0.name == "op" })?.value {
             case "cancel": BrowserJobs.shared.cancel(id)
             case "dismiss": BrowserJobs.shared.dismiss(id)
-            case "answer": BrowserJobs.shared.answer(id, text: items.first(where: { $0.name == "text" })?.value)
+            case "answer":
+                guard BrowserJobs.shared.jobs.first(where: { $0.id == id })?.agent?.question?.localOnly != true else { continue }
+                BrowserJobs.shared.answer(id, text: items.first(where: { $0.name == "text" })?.value)
             default: break
             }
         }
@@ -421,6 +632,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             Task { Agent.writeLog("extension reloaded in \(await BrowserBridge.shared.reloadAll()) browser(s)") }
         }
         for url in urls where url.scheme == "clinqy" && url.host == "answer" {
+            guard agent.question?.localOnly != true else { continue }
             agent.answer(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "text" }?.value)
         }
         for url in urls where url.scheme == "clinqy" && url.host == "cancel" {
@@ -532,7 +744,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let cmd = items.first { $0.name == "cmd" }?.value ?? "page"
         var out: String
         if !BrowserBridge.shared.isConnected {
-            out = "ERROR: the Clinqy browser extension isn't connected (open the browser; load extension/ from the repo)"
+            out = "ERROR: the browser extension isn’t connected. Open your browser and use Set Up Clinqy → Add the browser extension."
         } else if let page = await BrowserBridge.shared.snapshot() {
             switch cmd {
             case "url": out = "\(page.title)\n\(page.url)"
@@ -563,10 +775,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func beginNewRequest() {
         let front = NSWorkspace.shared.frontmostApplication
+        newRequestTarget = RequestTarget()
         if let front, front.bundleIdentifier != Bundle.main.bundleIdentifier {
-            newRequestTarget = RequestTarget(app: front,
-                files: front.bundleIdentifier == "com.apple.finder" ? AXEngine.copiedFiles(of: front) : [],
-                selection: AXEngine.selectedText(of: front))
+            newRequestTarget.app = front
+        }
+        // A queued request never inherits selection chips that belong to a running task.
+        // The visible composer is the only source of optional text and files.
+        if !agent.isRunning {
+            agent.selectedText = nil
+            agent.selectedFiles = []
+            agent.copied = nil
+            agent.annotation = nil
+            agent.continuation = nil
         }
         agent.newTaskMode = true
     }
@@ -580,6 +800,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // The composer captures Finder selections and text from the foreground app before its target menu opens.
         // An explicitly selected app uses only the task text and any attachments named in it.
         var target = existingApp ? RequestTarget() : newRequestTarget
+        selectionGeneration = UUID()
+        if !existingApp, !agent.isRunning {
+            target.selection = agent.selectedText
+            target.files = agent.selectedFiles
+        }
         // A background request that is an app task ("in the background: in TextEdit, …") runs on this agent's
         // native lane, queued behind the current run if needed; only browser tasks become isolated jobs.
         if background, BackgroundRouting.lane(for: request) == .mainAgent {
@@ -599,7 +824,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return true
         }
         if background {
-            return BrowserJobs.shared.submit(raw, files: newRequestTarget.files,
+            return BrowserJobs.shared.submit(raw, files: target.files,
                 browser: BrowserTaskRouting.browser(in: request) ?? newRequestTarget.app.flatMap { Launcher.isBrowser($0) ? $0.cleanName : nil }
                     ?? BrowserJobs.shared.running.compactMap(\.browser).first) != nil
         }
@@ -687,7 +912,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             "browserConnections": BrowserBridge.shared.connectedBrowserNames,
             "backgroundJobs": BrowserJobs.shared.jobs.filter { !$0.finished }.map { ["id": $0.id.uuidString, "started": $0.started, "coordinating": $0.coordinating, "phase": String(describing: $0.agent?.phase ?? .idle)] as [String: Any] },
         ]
-        if extensionInstaller?.autoLoad == .gaveUp { status["extensionInstall"] = "the run ended before the extension connected" }
+        if let issue = extensionInstaller?.extensionIssue { status["extensionInstall"] = issue }
+        else if extensionInstaller?.autoLoad == .gaveUp { status["extensionInstall"] = "the run ended before the extension connected" }
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Clinqy/cli", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         if let data = try? JSONSerialization.data(withJSONObject: status) { try? data.write(to: dir.appendingPathComponent("\(id).json")) }
@@ -727,7 +953,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var menu: NSMenu?
     private var runMenu: NSMenu?
 
+    private func installCompanion(_ menu: NSMenu) {
+        // Keep the old status item as a separate emergency stop target.
+        statusItem.menu = nil
+        statusItem.isVisible = false
+        let center = CompanionCenter()
+        companion = center
+        center.stop = { [weak self] id in self?.stopTask(id) }
+        center.navigate = { [weak self] destination in
+            guard let self, !Safety.screenLocked else { return }
+            switch destination {
+            case .chats: self.showWorkspace()
+            case .live: self.showLive()
+            case .tasks: self.showTasks()
+            case .dashboard: self.showDashboard()
+            case .provider: self.sharedWindow().presentDashboard(.provider)
+            case .projects: self.showProject()
+            case .permissions: self.checkPermissions()
+            case .telegram: self.showTelegram()
+            }
+        }
+        center.handoff = { [weak self] text, act, sendNow in
+            guard let self, !Safety.screenLocked else { return false }
+            let model = self.workspace.model
+            // Never inherit a previously selected chat's instructions, files or pending question.
+            guard model.create(name: "New chat", instructions: "", memory: "",
+                               mode: act ? .act : .ask, starter: text) else { return false }
+            // From this point the workspace owns the persisted draft, even on a routing failure.
+            self.workspace.show()
+            if sendNow { model.send() }
+            return true
+        }
+        center.install(agent: agent, menu: menu)
+    }
+
+    @objc func showProject() {
+        guard !Safety.screenLocked else { return }
+        ProjectWalkthrough.shared.open()
+    }
+
+    @objc func showCompanion() { companion?.toggle() }
+    var hasCompanion: Bool { companion != nil }
+
     private func setStatusIcon(running: Bool, background: Bool = false) {
+        if let companion {
+            companion.captureChanged(Recorder.shared.isRecording)
+            statusItem.isVisible = running && !background
+            if !statusItem.isVisible { return }
+            companion.close()
+        }
         guard let button = statusItem.button else { return }
         // A background run: blue, as the corner badge, and saying so (it's working out of sight).
         button.toolTip = running ? (background ? "Clinqy is working in the background" : "Click to stop Clinqy") : nil
@@ -755,6 +1029,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    func stopTask(_ id: UUID) {
+        guard let item = TaskStore.shared.record(id), !item.state.terminal else { return }
+        if item.scheduledReply != nil, let owner = item.workspaceID,
+           WorkspaceModel.shared.thread(owner)?.activeTask == id {
+            WorkspaceModel.shared.stop(owner)
+            return
+        }
+        if agent.isRunning, agent.taskRecordID == id { agent.cancel() }
+        else { BrowserJobs.shared.cancel(id) }
+    }
+
     @objc private func stopFromMenuBar() {
         if Recorder.shared.isRecording { stopWatching() } else { agent.cancel() }
     }
@@ -762,6 +1047,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: - Watch & learn
 
     private func startWatching() {
+        LiveCompanion.shared.close()
         panel.orderOut(nil)
         // Give the user their app back, then watch.
         if let target = agent.targetApp { target.activate() }
@@ -854,23 +1140,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func dispatchSchedules(now: Date = Date()) {
-        guard !agent.isRunning, agent.question == nil, !Recorder.shared.isRecording, TaskStore.shared.active == nil else { return }
+        guard !Recorder.shared.isRecording else { return }
         let store = TaskStore.shared
+        let desktopAvailable = !agent.isRunning && agent.question == nil && store.active == nil
+        let textAvailable = workspaceRuntime.hasTextCapacity
+        func available(_ owner: UUID?, _ reply: ScheduledReply?) -> Bool {
+            guard reply == nil ? desktopAvailable : textAvailable else { return false }
+            guard let owner else { return reply == nil }
+            guard let thread = WorkspaceModel.shared.thread(owner) else { return false }
+            return !thread.archived && !thread.busy
+        }
         // A crash requires review, but a task queued by this process can still be started after a
         // previous handoff/acknowledgement failure. Never create a second occurrence to recover it.
-        if let queued = store.queued.first(where: { self.isScheduledTask($0) && !$0.requiresReview }) {
+        if let queued = store.queued.first(where: {
+            self.isScheduledTask($0) && !$0.requiresReview && available($0.workspaceID, $0.scheduledReply)
+        }) {
             startScheduledTask(queued.id)
             return
         }
-        if let dispatch = Scheduler.dispatchDue(now: now, enqueue: { item, key in
-            store.enqueue(item.request, source: .mac, background: true, idempotencyKey: key)
+        if let dispatch = Scheduler.dispatchDue(now: now, eligible: { available($0.workspaceID, $0.reply) }, enqueue: { item, key in
+            store.enqueue(item.request, source: .mac, background: true, idempotencyKey: key,
+                          workspaceID: item.workspaceID, scheduledReply: item.reply, includeChatHistory: item.includeChatHistory)
         }) {
-            Agent.writeLog("scheduled request queued: \(dispatch.item.request) (\(dispatch.item.rule.label))")
+            Agent.writeLog("scheduled request queued: \(dispatch.item.id) (\(dispatch.item.rule.label))")
             startScheduledTask(dispatch.taskID)
             reportScheduleIssue()
             return
         }
         reportScheduleIssue()
+        guard desktopAvailable else { return }
         // Workflow occurrences use the same durable outbox/deduplication rule. Existing workflow schedules
         // retain minute-only eligibility; already queued task records survive acknowledgement failures.
         for var workflow in Workflows.shared.all {
@@ -921,23 +1219,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// phone for mirrored runs (Telegram-owned runs are asked by the agent; Telegram ignores the repeat).
     private func superviseMainQuestion() {
         guard let question = agent.question, let id = agent.taskRecordID, RunSupervisor.shared.entry(id) != nil else { return }
-        RunSupervisor.shared.question(run: id, text: question.text, options: question.options, sensitive: question.sensitive) { [weak self] fallback in
+        let publicQuestion = question.localOnly ? "Review the connection request in Clinqy" : question.text
+        RunSupervisor.shared.question(run: id, text: publicQuestion, options: question.localOnly ? [] : question.options,
+                                      sensitive: question.sensitive || question.localOnly) { [weak self] fallback in
             guard let self, self.agent.taskRecordID == id, self.agent.question == question else { return }
             Agent.writeLog("question timed out; using the safe default: " + (fallback.map { String($0.prefix(60)) } ?? "(no answer)"))
             // Marked as a timeout default even when it is a plain option ("No"): never filled in, remembered or read as a yes.
             self.agent.answer(AskApproval.timeoutReply(fallback))
         }
-        Telegram.shared.ask(question.text, options: question.options, sensitive: question.sensitive, from: agent)
+        if !question.localOnly {
+            Telegram.shared.ask(question.text, options: question.options, sensitive: question.sensitive, requiresReply: question.requiresTelegramReply, from: agent)
+        }
     }
 
     private func isScheduledTask(_ item: TaskStore.Record) -> Bool {
-        guard let key = item.dispatchKey else { return false }
-        return key.hasPrefix("schedule:") || key.hasPrefix("schedule-now:") || key.hasPrefix("workflow:")
+        item.isScheduled
     }
 
     private func startScheduledTask(_ id: UUID, reviewed: Bool = false) {
         let store = TaskStore.shared
         guard let item = store.record(id), item.state == .queued, !item.requiresReview || reviewed else { return }
+        if item.workspaceID != nil {
+            workspaceRuntime.start(item, reviewed: reviewed)
+            return
+        }
         var workflow: Workflow?
         if let key = item.dispatchKey, key.hasPrefix("workflow:") {
             let parts = key.split(separator: ":")
@@ -969,6 +1274,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func hotKeyDown() {
         // While watching, ⌃⌥ stops the recording and learns from it.
         if Recorder.shared.isRecording { stopWatching(); return }
+        if voice.isFollowUp { voice.abort() }
+        guard !dictating, !voice.isTranscribing else { return }
         // Summon always starts a separate request; existing work keeps its own controller and queue slot.
         guard pressedAt == nil else { return }   // key repeat
         pressedAt = Date()
@@ -1027,7 +1334,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                      onOtherKey: { [weak self] in self?.dictateAbandoned() })
         openMenuItem?.title = "Open Clinqy  (\(menuShortcutLabel(summon)))"
         let talkLabel = talkHotKey == nil ? menuShortcutLabel(summon) + " · hold" : menuShortcutLabel(Config.value("TALK_HOTKEY") ?? "")
-        talkMenuItem?.title = "Talk  (hold \(talkLabel))"
+        talkMenuItem?.title = "Voice Command  (hold \(talkLabel))"
     }
 
     private func menuShortcutLabel(_ value: String) -> String {
@@ -1066,9 +1373,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             endDictation()
             return
         }
-        guard !holdToTalk, !voice.isListening else { return }
+        guard !holdToTalk, !voice.busy else { return }
+        if let window = DictationReview.shared.window, window.isVisible {
+            window.makeKeyAndOrderFront(nil)
+            buddy.bubble("Copy or dismiss your last dictation first.", for: 3)
+            return
+        }
         dictating = true
         dictateStarted = Date()
+        dictationTarget = UserDefaults.standard.bool(forKey: "reviewDictation") ? nil : DictationTarget.capture()
         island.show()
         startListening(autoStop: false)
     }
@@ -1081,15 +1394,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         endDictation()
     }
 
-    /// Stops listening; nothing heard means nothing typed, so tidy up if no words arrive.
+    /// Keep this recording in dictation mode until finalization, even when recognition is slow.
+    /// Voice calls onGaveUp when it has no words, including permission failures and cancellation.
     private func endDictation() {
         voice.stop()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
-            guard let self, self.dictating, !self.voice.isListening else { return }
-            self.dictating = false
-            self.island.hide()
-            self.buddy.mood = self.agent.isRunning ? .acting : .idle
-        }
     }
 
     /// fn+⌃ was part of another shortcut (fn+⌃+arrow…): drop the dictation.
@@ -1097,21 +1405,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard dictating, dictateStarted != nil else { return }
         dictating = false
         dictateStarted = nil
+        dictationTarget = nil
         voice.cancel()
         island.hide()
         buddy.mood = agent.isRunning ? .acting : .idle
     }
 
-    /// Types what was said into whatever has the keyboard focus, like the keyboard would.
     private func typeDictation(_ text: String) {
+        let target = dictationTarget
+        dictationTarget = nil
         let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !words.isEmpty else { return }
-        Agent.writeLog("dictation: typed \(words.count) characters")
-        AXEngine.enter(words)
+        guard !words.isEmpty, !Safety.screenLocked else { return }
+        if UserDefaults.standard.bool(forKey: "reviewDictation") {
+            DictationReview.shared.present(words, reason: "Review your dictation. Nothing has been inserted.")
+        } else if let target {
+            if let reason = target.insert(words) { DictationReview.shared.present(words, reason: reason) }
+            else { buddy.bubble("Dictation inserted", for: 1.5) }
+        } else {
+            DictationReview.shared.present(words, reason: "I couldn’t verify an editable field. Nothing was inserted.")
+        }
     }
 
     private func dedicatedTalkDown() {
-        guard pressedAt == nil else { return }
+        if voice.isFollowUp { voice.abort() }
+        guard pressedAt == nil, !dictating, !voice.isTranscribing else { return }
         pressedAt = Date()
         beginNewRequest()
         holdToTalk = true
@@ -1130,18 +1447,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func startListening(autoStop: Bool) {
+        voice.cancelDraft()
+        guard !voice.busy else { return }
+        ReplySpeaker.shared.stop()
         buddy.mood = .listening
         voice.start(autoStop: autoStop)
     }
 
     /// After a spoken task, keep listening a few seconds for a follow-up that builds on it ("now email that to
     /// Rahul"), without pressing ⌃⌥ again. Silence closes the mic. FOLLOW_UP=off turns it off.
-    private func listenForFollowUp() {
-        guard !["off", "0", "no", "false"].contains((Config.value("FOLLOW_UP") ?? "on").lowercased()) else { return }
+    private func listenForFollowUp(to entry: History.Entry, task: UUID) {
+        let speaker = ReplySpeaker.shared
+        guard speaker.followUp, speaker.source == nil else { return }
+        let generation = speaker.generation
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
             guard let self, !self.agent.isRunning, self.agent.question == nil, !self.voice.isListening,
-                  !Recorder.shared.isRecording, !self.panel.isVisible else { return }
-            self.agent.continuation = History.shared.entries.first
+                  !Recorder.shared.isRecording, !self.panel.isVisible, !self.voice.busy,
+                  !Safety.screenLocked, !Safety.micInUse, self.agent.taskRecordID == task,
+                  speaker.followUp, speaker.generation == generation, speaker.source == nil,
+                  History.shared.entries.contains(where: { $0.id == entry.id }) else { return }
+            self.agent.continuation = entry
             self.followUpOpen = true
             self.island.show()
             self.buddy.mood = .listening
@@ -1150,26 +1475,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func rememberTarget() {
+        editTarget = nil
+        selectionGeneration = UUID()
         guard agent.question == nil, !agent.isRunning else { return }   // answering or steering, not starting anew
         let front = NSWorkspace.shared.frontmostApplication
         guard let front, front.bundleIdentifier != Bundle.main.bundleIdentifier else { return }
         agent.targetApp = front
-        // Files selected in Finder ride along instead of text ("compress this", "merge these").
-        agent.selectedFiles = front.bundleIdentifier == "com.apple.finder" ? AXEngine.copiedFiles(of: front) : []
+        agent.selectedText = nil
+        agent.selectedFiles = []
         agent.copied = nil
+        guard AXEngine.allowsSelectionCapture(in: front) else { return }
+        let generation = selectionGeneration
+        // Files selected in Finder ride along instead of text ("compress this", "merge these").
+        let files = front.bundleIdentifier == "com.apple.finder" ? AXEngine.copiedFiles(of: front) : []
+        guard generation == selectionGeneration, !Safety.screenLocked, !agent.isRunning else { return }
+        agent.selectedFiles = files
         guard agent.selectedFiles.isEmpty else { agent.selectedText = nil; return }
         // Whatever the user had highlighted goes along with their request.
         agent.selectedText = AXEngine.selectedText(of: front)
         if agent.selectedText == nil, !Launcher.isBrowser(front) {
-            agent.selectedText = AXEngine.copiedSelection(of: front)
+            let selection = AXEngine.copiedSelection(of: front)
+            guard generation == selectionGeneration, !Safety.screenLocked, !agent.isRunning else { return }
+            agent.selectedText = selection
         }
         // Nothing highlighted: something they copied a moment ago may be what "this" means.
         if agent.selectedText == nil, let c = Clipboard.recent() {
             agent.copied = .init(text: c.text, files: c.files, age: c.age)
         }
         if agent.selectedText == nil, Launcher.isBrowser(front), BrowserBridge.shared.isConnected {
-            Task { [agent] in
-                if let text = await BrowserBridge.shared.selection(in: front), agent?.isRunning == false { agent?.selectedText = text }
+            Task { [weak self] in
+                guard let text = await BrowserBridge.shared.selection(in: front), let self,
+                      generation == self.selectionGeneration, !Safety.screenLocked, Safety.secureInputBlock() == nil,
+                      self.agent.targetApp?.processIdentifier == front.processIdentifier, !self.agent.isRunning, self.agent.selectedText == nil,
+                      self.agent.selectedFiles.isEmpty else { return }
+                self.agent.selectedText = text
+                self.agent.copied = nil
             }
         }
     }
@@ -1203,13 +1543,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         editItem.submenu = edit
         let main = NSMenu()
         main.addItem(NSMenuItem(title: "Clinqy", action: nil, keyEquivalent: ""))
+        let file = NSMenu(title: "File")
+        file.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        file.addItem(withTitle: "Settings…", action: #selector(showSettings), keyEquivalent: ",").target = self
+        let fileItem = NSMenuItem(title: file.title, action: nil, keyEquivalent: "")
+        fileItem.submenu = file
+        main.addItem(fileItem)
         main.addItem(editItem)
         NSApp.mainMenu = main
     }
 
     /// Starts with the Mac by default (installed copy only), unless the user switched it off in the menu.
     private func enableOpenAtLogin() {
-        guard Bundle.main.bundlePath.hasPrefix("/Applications/"),
+        guard !Self.localPreview, Bundle.main.bundlePath.hasPrefix("/Applications/"),
               !UserDefaults.standard.bool(forKey: "openAtLoginOff"),
               SMAppService.mainApp.status != .enabled else { return }
         try? SMAppService.mainApp.register()
@@ -1226,16 +1572,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         item.state = SMAppService.mainApp.status == .enabled ? .on : .off
     }
 
+    private func discardQuickEdit() {
+        selectionGeneration = UUID()
+        editTarget = nil
+        quickEditor?.close()
+        quickEditor = nil
+    }
+
+    func openQuickEdit(_ selected: String) {
+        guard !Safety.screenLocked, !agent.isRunning, !voice.busy, agent.question == nil,
+              ReviewCenter.shared.pending == nil, panel.isVisible,
+              agent.selectedText?.utf8.elementsEqual(selected.utf8) == true else { return }
+        let name = agent.targetApp?.localizedName ?? "Selection"
+        let target = agent.dryRun ? nil : editTarget
+        editTarget = nil
+        selectionGeneration = UUID()
+        agent.selectedText = nil
+        agent.newTaskMode = false
+        panel.orderOut(nil)
+        if let editor = quickEditor, editor.window?.isVisible == true {
+            editor.window?.makeKeyAndOrderFront(nil)
+            return
+        }
+        let editor = QuickEditController()
+        quickEditor = editor
+        editor.present(selected, source: name, target: target)
+    }
+
     @objc func togglePanel() {
         if panel.isVisible && agent.newTaskMode { panel.orderOut(nil); return }
         beginNewRequest()
         rememberTarget()
+        if let selected = agent.selectedText, !agent.isRunning, let target = DictationTarget.capture(),
+           target.matchesSelection(selected, app: agent.targetApp) { editTarget = target }
         island.hide()
         panel.showCentered()
     }
 
     @objc func toggleMic() {
-        if voice.isListening { voice.stop(); return }
+        if voice.isListening || voice.starting { voice.stop(); return }
         rememberTarget()
         if !panel.isVisible { panel.showCentered() }
         startListening(autoStop: true)
@@ -1244,6 +1619,64 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func showApplications() { agent.showApplications() }
 
     @objc func openProfile() { Profile.open() }
+
+    @objc private func showLive() { workspace.open(.live) }
+    @objc private func showConversation() { workspace.open(.talk) }
+    @objc private func findInClinqy() { workspace.showSearch() }
+    @objc private func showToday() { workspace.showToday() }
+    @objc func showWorkspace() { workspace.show() }
+    @objc private func pauseRemoteAccess() {
+        Telegram.shared.setAccess(.paused)
+        buddy.bubble("Telegram paused. Resume in Telegram settings.", for: 4)
+    }
+
+    @objc private func showTelegram() { workspace.showTelegram() }
+    @objc private func readScreen() { workspace.open(.snip) }
+    @objc private func showGuide() { GuideController.shared.show() }
+    @objc private func showVoice() { workspace.showVoice() }
+    @objc private func showConnections() { workspace.showConnections() }
+    @objc private func choosePlayback(_ item: NSMenuItem) {
+        guard let value = item.representedObject as? String,
+              let preference = PlaybackMode.Preference(rawValue: value) else { return }
+        setPlaybackPreference(preference)
+    }
+
+    func setPlaybackPreference(_ preference: PlaybackMode.Preference) {
+        playbackMonitor.select(preference)
+        updatePlaybackMenu()
+    }
+
+    private func updatePlaybackMenu() {
+        let preference = playbackMonitor.preference
+        playbackItem?.title = "Playback Mode · " + (preference == .automatic
+            ? (PlaybackMode.enabled ? "Auto On" : "Auto Idle") : preference.title)
+        for item in playbackItem?.submenu?.items ?? [] {
+            item.state = (item.representedObject as? String) == preference.rawValue ? .on : .off
+        }
+    }
+
+    private func applyPlaybackMode() {
+        let enabled = PlaybackMode.enabled
+        updatePlaybackMenu()
+        workspace.setNotchEnabled(notchEnabled)
+        companion?.placeBubble()
+        if enabled {
+            let live = LiveCompanion.shared
+            if !live.sharing.isEmpty { live.stop() }
+            ScreenTextController.shared.close()
+            AgentScreenView.shared.closePreview()
+            overlay.cancel()
+            island?.hide()
+            WorkingBadge.shared.hide()
+        }
+    }
+
+    @objc private func toggleChatNotch(_ item: NSMenuItem) {
+        let enabled = UserDefaults.standard.bool(forKey: "hideChatNotch")
+        UserDefaults.standard.set(!enabled, forKey: "hideChatNotch")
+        item.state = enabled ? .on : .off
+        workspace.setNotchEnabled(notchEnabled)
+    }
 
     @objc func showTasks() { TasksPanel.shared.show() }
 
@@ -1267,6 +1700,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: - Schedules menu
 
     func menuNeedsUpdate(_ menu: NSMenu) {
+        if menu.items.first?.action == #selector(setVoiceLanguage(_:)) {
+            for entry in menu.items { entry.state = (entry.representedObject as? String) == SpeechModel.language ? .on : .off }
+            return
+        }
         menu.removeAllItems()
         if menu === runMenu { return fillRunMenu(menu) }
         let items = Scheduler.all
@@ -1282,12 +1719,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             none.isEnabled = false
         }
         for item in items {
-            let title = "\(item.request.prefix(50))\(item.request.count > 50 ? "…" : "")  ·  \(Scheduler.describe(item))"
+            let owner = item.workspaceID.flatMap { WorkspaceModel.shared.thread($0)?.name }.map { $0 + " · " } ?? ""
+            let title = owner + "\(item.request.prefix(50))\(item.request.count > 50 ? "…" : "")  ·  \(Scheduler.describe(item))"
             let row = NSMenuItem(title: title, action: nil, keyEquivalent: "")
             let sub = NSMenu()
             sub.addItem(withTitle: item.policy.label, action: nil, keyEquivalent: "").isEnabled = false
-            let run = sub.addItem(withTitle: "Run Now", action: #selector(runScheduleNow(_:)), keyEquivalent: "")
-            run.representedObject = item.request
+            let run = sub.addItem(withTitle: item.hasNearbyOccurrence(at: Date()) ? "Run Extra Copy Now…" : "Run Now",
+                                  action: #selector(runScheduleNow(_:)), keyEquivalent: "")
+            run.isEnabled = !item.isPaused
+            run.representedObject = item.id
             run.target = self
             let remove = sub.addItem(withTitle: "Remove", action: #selector(removeSchedule(_:)), keyEquivalent: "")
             remove.representedObject = item.id
@@ -1296,17 +1736,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(row)
         }
         menu.addItem(.separator())
+        menu.addItem(withTitle: "Manage Schedules…", action: #selector(manageSchedules), keyEquivalent: "").target = self
         let add = menu.addItem(withTitle: "New Schedule…", action: #selector(newSchedule), keyEquivalent: "")
         add.target = self
     }
 
     /// The background run's menu: what it's on now, watch it, stop it.
     private func fillRunMenu(_ menu: NSMenu) {
-        let now = agent.question.map { "Asks: " + $0.text } ?? agent.steps.last?.text ?? "Working…"
+        let now = agent.question.map { $0.localOnly || $0.sensitive ? "Review a private question in Clinqy" : "Asks: " + $0.text } ?? agent.steps.last?.text ?? "Working…"
         let status = menu.addItem(withTitle: String(now.prefix(60)) + (now.count > 60 ? "…" : ""), action: nil, keyEquivalent: "")
         status.isEnabled = false
         menu.addItem(.separator())
         menu.addItem(withTitle: "Show Background Work", action: #selector(showBackgroundWork), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "Chats & Agents…", action: #selector(showWorkspace), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "Tasks & Recovery…", action: #selector(showTasks), keyEquivalent: "").target = self
+        menu.addItem(.separator())
+        if Telegram.shared.configured, Telegram.shared.access != .paused {
+            menu.addItem(withTitle: "Pause Telegram", action: #selector(pauseRemoteAccess), keyEquivalent: "").target = self
+        }
         menu.addItem(withTitle: "Stop", action: #selector(stopFromMenuBar), keyEquivalent: "").target = self
     }
 
@@ -1316,51 +1763,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func runScheduleNow(_ item: NSMenuItem) {
-        guard let request = item.representedObject as? String, !agent.isRunning else { return }
-        guard let id = TaskStore.shared.enqueue(request, source: .mac, background: true,
-                                                idempotencyKey: "schedule-now:" + UUID().uuidString) else {
-            reportScheduleIssue(TaskStore.shared.storageError)
-            return
+        guard let id = item.representedObject as? UUID, !Safety.screenLocked,
+              let snapshot = Scheduler.all.first(where: { $0.id == id }) else { return }
+        if snapshot.hasNearbyOccurrence(at: Date()) {
+            let alert = NSAlert()
+            alert.messageText = "Run an extra copy?"
+            alert.informativeText = "An automatic run is due soon or was just queued. Running this task now adds an independent copy and keeps its normal schedule."
+            alert.addButton(withTitle: "Cancel")
+            alert.addButton(withTitle: "Run extra copy")
+            guard alert.runModal() == .alertSecondButtonReturn, !Safety.screenLocked else { return }
+            guard Scheduler.all.first(where: { $0.id == id }) == snapshot else {
+                buddy.bubble("The schedule changed. Check recent runs first.", for: 4)
+                return
+            }
         }
-        startScheduledTask(id)
+        if let error = runSchedule(id) { buddy.bubble(error, for: 4) }
     }
 
-    /// Asks for a request and when to run it ("every weekday at 9", "tomorrow 8:30", "in 20 minutes").
-    @objc func newSchedule() {
-        let alert = NSAlert()
-        alert.messageText = "Schedule a task"
-        alert.informativeText = "When: “at 9am”, “tomorrow 8:30”, “in 20 minutes”, “every weekday at 9”, “daily 18:00”, “every hour”."
-        let request = NSTextField(frame: NSRect(x: 0, y: 30, width: 320, height: 24))
-        request.placeholderString = "What should I do? e.g. check placement mail"
-        let when = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
-        when.placeholderString = "When? e.g. every weekday at 9"
-        request.frame.origin.y = 64
-        when.frame.origin.y = 34
-        let missed = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 320, height: 26))
-        missed.addItems(withTitles: Scheduler.MissedRunPolicy.allCases.map(\.label))
-        let box = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 88))
-        box.addSubview(request)
-        box.addSubview(when)
-        box.addSubview(missed)
-        alert.accessoryView = box
-        alert.window.initialFirstResponder = request
-        alert.addButton(withTitle: "Schedule")
-        alert.addButton(withTitle: "Cancel")
-        NSApp.activate(ignoringOtherApps: true)
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        let text = request.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
-        let done = NSAlert()
-        let policy = Scheduler.MissedRunPolicy.allCases[max(0, missed.indexOfSelectedItem)]
-        if let line = Scheduler.add(request: text, phrase: when.stringValue, missed: policy) {
-            done.messageText = line.hasPrefix("FAILED:") ? "Schedule couldn't be saved" : "Scheduled"
-            done.informativeText = line
-        } else {
-            done.messageText = "I couldn't read “\(when.stringValue)” as a time"
-            done.informativeText = "Try “at 9am”, “tomorrow 8:30”, “in 20 minutes” or “every weekday at 9”."
+    func runSchedule(_ scheduleID: UUID) -> String? {
+        guard let schedule = Scheduler.all.first(where: { $0.id == scheduleID }), !schedule.isPaused,
+              schedule.end.map({ $0 >= Date() }) ?? true else { return "Check that the schedule is still active." }
+        guard !Recorder.shared.isRecording else { return "Finish recording before running a schedule." }
+        if schedule.reply != nil {
+            guard workspaceRuntime.hasTextCapacity else { return "Wait for a background reply slot to open." }
+        } else if agent.isRunning || agent.question != nil || TaskStore.shared.active != nil {
+            return "Another task is active. Wait for it to finish, then try again."
         }
-        done.runModal()
+        if let owner = schedule.workspaceID {
+            guard let thread = WorkspaceModel.shared.thread(owner), !thread.archived, !thread.busy else {
+                return "That agent is busy or unavailable."
+            }
+        }
+        guard let id = TaskStore.shared.enqueue(schedule.request, source: .mac, background: true,
+                                                idempotencyKey: "schedule-now:" + schedule.id.uuidString.lowercased() + ":" + UUID().uuidString,
+                                                workspaceID: schedule.workspaceID, scheduledReply: schedule.reply,
+                                                includeChatHistory: schedule.includeChatHistory) else {
+            return TaskStore.shared.storageError ?? "Couldn’t queue this task."
+        }
+        startScheduledTask(id)
+        return nil
     }
+
+    func scheduleForAgent(_ owner: UUID, request: String, sourceReply: ScheduledReply? = nil, fromConversation: Bool = false) {
+        workspace.showSchedules(draft: ScheduleDraft(owner: owner, request: request, sourceReply: sourceReply, fromConversation: fromConversation))
+    }
+
+    @objc func newSchedule() { workspace.showSchedules(draft: ScheduleDraft()) }
+    func reviewDashboardSchedules(_ draft: ScheduleDraft?) {
+        guard !Safety.screenLocked, Voice.shared.draftOwner == nil else { return }
+        workspace.showSchedules(draft: workspace.scheduleDraft ?? draft)
+    }
+
+    @objc func manageSchedules() { workspace.showSchedules() }
 
     @objc func toggleDryRun(_ item: NSMenuItem) {
         agent.dryRun.toggle()
@@ -1372,20 +1826,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Connects a Telegram bot (its token from @BotFather), then pairs the user's chat with a one-time link.
     @objc func setUpTelegram() {
         let bot = Telegram.shared
+        guard bot.access != .paused else { workspace.showTelegram(); return }
         NSApp.activate(ignoringOtherApps: true)
         if bot.token != nil {
             let alert = NSAlert()
             alert.messageText = "Telegram"
             alert.informativeText = bot.chatID == nil ? "The bot is set up but no chat is paired yet."
-                : "Paired: tasks you message the bot run on this Mac, in the background unless you say otherwise."
+                : bot.access == .files ? "Paired for Work folder requests. Mac control is off."
+                : "Paired for tasks and files. Pairing another chat will stop current Telegram tasks and revoke Work access."
             alert.addButton(withTitle: "Pair a Chat")
             alert.addButton(withTitle: "Cancel")
             alert.addButton(withTitle: "Disconnect")
             switch alert.runModal() {
             case .alertFirstButtonReturn: return pairTelegram()
             case .alertThirdButtonReturn:
-                try? Config.write(["TELEGRAM_BOT_TOKEN": nil, "TELEGRAM_CHAT_ID": nil])
-                bot.start()
+                disconnectTelegram()
                 return
             default: return
             }
@@ -1403,30 +1858,67 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         let token = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !token.isEmpty else { return }
-        try? Config.write(["TELEGRAM_BOT_TOKEN": token, "TELEGRAM_CHAT_ID": nil])
-        pairTelegram()
+        pairTelegram(proposed: token)
     }
 
-    private func pairTelegram() {
+    func disconnectTelegram() {
+        let bot = Telegram.shared
+        bot.setAccess(.paused)
+        bot.enableVoiceNotes(false)
+        bot.fileDesk.revoke()
+        do {
+            try Config.write(["TELEGRAM_BOT_TOKEN": nil, "TELEGRAM_CHAT_ID": nil])
+            bot.start()
+            if bot.token != nil || bot.chatID != nil {
+                telegramSetupError("Telegram is paused. Remove TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID from your environment to finish disconnecting.")
+            }
+        } catch { telegramSetupError("Telegram is paused. Couldn’t remove the saved bot settings. Check write access to the configuration file.") }
+    }
+
+    private func telegramSetupError(_ message: String) {
+        let alert = NSAlert()
+        alert.messageText = "Telegram setup"
+        alert.informativeText = message
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
+    }
+
+    private func pairTelegram(proposed: String? = nil) {
         Task { @MainActor in
             let bot = Telegram.shared
-            guard await bot.checkToken() != nil else {
-                let alert = NSAlert()
-                alert.messageText = "Telegram didn't accept that token"
-                alert.informativeText = "Check it in @BotFather (/mybots → API Token) and try again."
-                NSApp.activate(ignoringOtherApps: true)
-                alert.runModal()
+            guard let name = await bot.checkToken(proposed) else {
+                if bot.access != .paused { telegramSetupError("Couldn’t verify the bot. Check your connection and the token from @BotFather, then try again.") }
                 return
+            }
+            guard bot.access != .paused else { return }
+            if let proposed {
+                guard bot.token == nil else { return }
+                do {
+                    var changes: [String: String?] = ["TELEGRAM_BOT_TOKEN": proposed, "TELEGRAM_CHAT_ID": nil]
+                    if Config.value("TELEGRAM_RUNS") == nil { changes["TELEGRAM_RUNS"] = "telegram" }
+                    if Config.value("TELEGRAM_AUTO_SCREENSHOTS") == nil { changes["TELEGRAM_AUTO_SCREENSHOTS"] = "0" }
+                    try Config.write(changes)
+                    guard bot.token == proposed, bot.chatID == nil else {
+                        bot.setAccess(.paused)
+                        return telegramSetupError("Telegram is paused. An environment setting is overriding the saved bot or chat.")
+                    }
+                    bot.skipBacklog()
+                    UserDefaults.standard.removeObject(forKey: "telegramOffset")
+                } catch { return telegramSetupError("Couldn’t save the verified bot. Check write access to the configuration file.") }
             }
             bot.start()
             let (code, link) = bot.pairLink()
             let alert = NSAlert()
-            alert.messageText = "Pair your Telegram chat"
+            alert.messageText = "Pair with @\(name)"
             alert.informativeText = "Open the bot and press Start, or send it:\n/pair \(code)\n\nThe code works for 10 minutes."
             alert.addButton(withTitle: "Open in Telegram")
             alert.addButton(withTitle: "Done")
+            alert.addButton(withTitle: "Revoke code")
             NSApp.activate(ignoringOtherApps: true)
-            if alert.runModal() == .alertFirstButtonReturn, let link { NSWorkspace.shared.open(link) }
+            let choice = alert.runModal()
+            guard bot.pairingUntil != nil else { return }
+            if choice == .alertFirstButtonReturn, let link { NSWorkspace.shared.open(link) }
+            if choice == .alertThirdButtonReturn { bot.cancelPairing() }
         }
     }
 
@@ -1437,6 +1929,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func toggleNotifications(_ item: NSMenuItem) {
         NotificationPolicy.enabled.toggle()
+        SavedReminders.shared.refresh(requestAccess: NotificationPolicy.enabled)
         item.state = NotificationPolicy.enabled ? .on : .off
     }
 
@@ -1473,9 +1966,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func sharedWindow() -> OnboardingWindow {
         if let onboarding { return onboarding }
-        let window = OnboardingWindow(onFinish: { [weak self] in
+        let window = OnboardingWindow(onFinish: { [weak self] destination in
             Brain.prewarm()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self?.panel.showCentered() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                guard let self else { return }
+                switch destination {
+                case .workspace: self.workspace.show()
+                case .example(let mode, let text): self.workspace.open(mode == .draw ? .draw : .draft, text: text)
+                case .commandBar: self.panel.showCentered()
+                case .schedule(let sample): self.workspace.showSchedules(draft: ScheduleDraft(example: sample))
+                }
+            }
         }, run: { [weak self] task in
             self?.agent.submit(task, test: true)
         }, isRunning: { [weak self] in
@@ -1491,6 +1992,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func showOnboarding() { sharedWindow().presentSetup() }
 
+    private static var localPreview: Bool {
+        DesktopLaunch.isPreview
+    }
     private var updateMenuItem: NSMenuItem?
 
     /// Installs the update the background check found, or checks now.
@@ -1500,8 +2004,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func showDashboard() { sharedWindow().presentDashboard() }
+    @objc private func showSettings() { sharedWindow().presentDashboard(.settings) }
 
     @objc func checkPermissions() {
+        if companionEnabled {
+            sharedWindow().presentPermissions()
+            return
+        }
         let lines = Permissions.all.map { "\($0.granted() ? "✅" : "❌")  \($0.name): \($0.why)" }
         let alert = NSAlert()
         alert.messageText = Permissions.allGranted ? "All permissions granted" : "Clinqy needs these permissions"
