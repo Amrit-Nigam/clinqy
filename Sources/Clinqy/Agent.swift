@@ -1670,6 +1670,14 @@ final class Agent: ObservableObject {
                     cutShort = true
                     break
                 }
+                if turn == 0, kind == "wait", !runDry, pendingVerification == nil,
+                   ActionContract.needsTriggerObservation(request: request, actions: Array(actions.prefix(i + 1))) {
+                    results.append("Paused before waiting. This batch opened the page but sent no page input. " +
+                        "Inspect the fresh page below. Check whether the requested interaction still needs to happen before waiting. " +
+                        "Do not reopen the page or repeat an input that may already have been delivered.")
+                    cutShort = true
+                    break
+                }
                 // click/type/open_* already wait for the screen to settle; a wait stacked on top is mostly dead time.
                 if kind == "wait", i > 0,
                    ["click", "type", "open_url", "open_app", "key"].contains(actions[i - 1]["do"] as? String ?? ""),

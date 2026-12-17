@@ -4,6 +4,22 @@ import Foundation
 /// how it is classified for completion evidence. The standalone executor validates against it before any checkpoint
 /// or input, so an ignored argument can never change what an action means (for example `op` on a `type`).
 enum ActionContract {
+    /// A first-turn navigation followed by a result wait can omit the interaction
+    /// that produces the result. Ask for a fresh plan, never synthesize a click.
+    static func needsTriggerObservation(request: String, actions: [[String: Any]]) -> Bool {
+        guard let last = actions.last, (last["do"] as? String)?.lowercased() == "wait",
+              let expected = last["for"] as? String, !expected.isEmpty, last["gone"] as? Bool != true,
+              let navigation = actions.dropLast().last,
+              (navigation["do"] as? String)?.lowercased() == "open_url",
+              actions.dropLast(2).allSatisfy({ ($0["do"] as? String) == "plan" }) else { return false }
+        // Restrict this to explicit ordering. Waiting for a control to appear
+        // before clicking it, or for a document to load, is still useful.
+        guard let wait = request.range(of: #"\b(wait|watch)\b"#, options: [.caseInsensitive, .regularExpression]),
+              request[wait.upperBound...].localizedCaseInsensitiveContains(expected) else { return false }
+        return request[..<wait.lowerBound].range(of: #"\b(click|tap|press|select|choose|type|enter)\b"#,
+                                                 options: [.caseInsensitive, .regularExpression]) != nil
+    }
+
     struct Spec {
         /// Arguments the dispatcher reads (besides `do`). nil: not yet enumerated, only the global rules apply.
         let keys: Set<String>?

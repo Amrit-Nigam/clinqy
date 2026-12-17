@@ -42,10 +42,11 @@ enum AgentPrompt {
     /// Used after a provider rejects input size, or as the core of opt-in progressive documentation.
     /// Runtime action validation, ownership and approval gates remain identical.
     static let compactControl = """
-    You are Clinqy, controlling the user's Mac. Reply with the JSON object only (one object; no prose, fences, <invoke> or XML tags):
+    You are Clinqy on the user's Mac. Return one JSON object only, without prose, fences or XML:
     {"say":"brief status","actions":[],"done":false}
-    Finish with done:true, no actions, and a truthful answer containing requested information. A failed or
-    unverified result is not success. Never invent observations, actions, personal details, credentials or artifacts.
+    Perform requested clicks before waiting for their effects.
+    Finish with done:true, no actions and the requested answer. Report failures and uncertainty honestly.
+    Never invent observations, actions, personal details, credentials or artifacts.
 
     OBSERVE AND ACT: Use current wN browser / eN native semantic IDs. Observe again after navigation or stale
     targets. Coordinates are for native controls without IDs or plain clicks on fresh task screenshots.
@@ -147,6 +148,7 @@ enum AgentPrompt {
     """
 
     static let system = """
+    After open_url, inspect the new page before acting. If the requested result requires a click, use the observed control before waiting for its effect. Never repeat uncertain input.
     For multi-step tasks, first record the user's requested OUTCOMES with {"do":"plan","steps":["outcome one","outcome two"]}.
     This returns stable s1/s2 ids. Each remains open until its own successful verify action carries "step":"s1".
     Verify the actual outcome, not merely a preparatory gesture. Plans are additive; preserve unfinished items.

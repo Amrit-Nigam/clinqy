@@ -7,6 +7,21 @@ import CryptoKit
         func check(_ condition: Bool, _ label: String) {
             precondition(condition, label); checks += 1
         }
+        let request = "Click Generate once, then wait for the exact text “Report available”"
+        let navigation = ["do": "open_url", "url": "https://example.org"]
+        let resultWait = ["do": "wait", "for": "Report available"]
+        func observeFirst(_ actions: [[String: Any]], _ task: String) -> Bool {
+            ActionContract.needsTriggerObservation(request: task, actions: actions)
+        }
+        check(observeFirst([navigation, resultWait], request), "navigation cannot skip the requested trigger")
+        check(observeFirst([["do": "plan"], navigation, resultWait], request), "planning is not a page input")
+        check(!observeFirst([navigation, resultWait], "Wait for Report available, then click Edit"), "wait before click")
+        check(!observeFirst([navigation, resultWait], "Wait for Report available"), "passive wait")
+        check(!observeFirst([navigation, ["do": "wait", "for": "Generate"]], request), "wait for prerequisite")
+        check(!observeFirst([navigation, ["do": "wait", "condition": ["kind": "ready"]]], request), "ready wait")
+        check(!observeFirst([navigation, ["do": "click", "id": "w1"], resultWait], request), "wait after actual input")
+        check(!observeFirst([["do": "type"], navigation, resultWait], request), "never suggest a retry after earlier input")
+        check(!observeFirst([resultWait], request), "later standalone wait")
         check(!RunLoopProgress.stalled(screenUnchanged: true, failures: 0, scrollAdvanced: true),
               "a confirmed pane scroll advances even if the same controls remain visible")
         check(RunLoopProgress.stalled(screenUnchanged: true, failures: 0, scrollAdvanced: false),
