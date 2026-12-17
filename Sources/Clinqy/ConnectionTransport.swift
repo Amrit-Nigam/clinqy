@@ -61,6 +61,10 @@ struct MCPEventDecoder {
     let requestID: String
     private var dataLines: [String] = []
 
+    init(requestID: String) {
+        self.requestID = requestID
+    }
+
     mutating func accept(_ line: String) -> Data? {
         guard line.isEmpty else {
             if line.hasPrefix("data:") {
