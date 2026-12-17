@@ -142,7 +142,8 @@ actor CodexAppServer {
         }
         var params: [String: Any] = ["cwd": directory.path, "ephemeral": true, "environments": [],
             "sandbox": "read-only", "approvalPolicy": "untrusted",
-            "baseInstructions": system + "\nReturn only the next assistant reply. All computer actions are performed by Clinqy. Do not call tools."]
+            "baseInstructions": system + "\nReturn only the next assistant reply. All computer actions are performed by Clinqy. Do not call tools.",
+            "developerInstructions": "This session supplies text to Clinqy. Never use Codex tools, spawn agents or call wait_agent. Clinqy handles waiting and parallel work itself. Express requested actions only in the reply format specified by Clinqy."]
         if !model.isEmpty { params["model"] = model }
         let result = try await request("thread/start", params)
         guard let thread = result.value["thread"] as? [String: Any], let id = thread["id"] as? String,

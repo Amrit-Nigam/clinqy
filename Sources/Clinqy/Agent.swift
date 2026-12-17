@@ -1329,6 +1329,7 @@ final class Agent: ObservableObject {
         var askedForAnswer = false
         var promptedTargetSearch = false
         var promptedFirstNavigation = false
+        var reconcileVerification = false
         var lastScreen = ""
         // What the model was last shown, so later turns can say only what changed (see screenText).
         var shown: Observation?
@@ -1481,6 +1482,7 @@ final class Agent: ObservableObject {
             if image != nil, assetInput == nil { recordVisual(page: obs.page, window: obs.nativeWindow) }
             // Anything the user added mid-task comes first: it can change the plan.
             if !addedNotes.isEmpty {
+                reconcileVerification = false
                 message = "The user added while you were working (take it into account; it may change the plan):\n"
                     + addedNotes.map { "- \($0)" }.joined(separator: "\n") + "\n\n" + message
                 addedNotes = []
@@ -1507,7 +1509,7 @@ final class Agent: ObservableObject {
             let (partials, sink) = AsyncStream<String>.makeStream(bufferingPolicy: .bufferingNewest(1))
             let sent = message, failed = failures, shot = image
             let stream: @Sendable (String) -> Void = { text in _ = sink.yield(text) }
-            let partial = Self.earlyStartOn ? stream : nil
+            let partial = Self.earlyStartOn && !reconcileVerification ? stream : nil
             let measuredRunID = runID
             let replying = Task { @MainActor () throws -> String in
                 let modelStart = ProcessInfo.processInfo.systemUptime
@@ -1592,6 +1594,13 @@ final class Agent: ObservableObject {
             // A bare action ({"do":"ask",…}) instead of the wrapper is still a clear intent.
             var actions = (json["actions"] as? [[String: Any]]) ?? (json["do"] is String ? [json] : [])
             let isDone = json["done"] as? Bool == true
+            if reconcileVerification {
+                reconcileVerification = false
+                if addedNotes.isEmpty && (!actions.isEmpty || !isDone || say.isEmpty) {
+                    finish(ok: false, "A check succeeded, but the final result still needs review. No further action was taken.")
+                    return
+                }
+            }
             // The model saw the last failure and chose to do nothing (usually to finish): that's its answer to it,
             // so it no longer blocks finishing. Without this a failed step before a plain "done" loops to the step cap.
             if actions.isEmpty { failures = 0 }
@@ -1654,6 +1663,7 @@ final class Agent: ObservableObject {
                 if !e.result.ok { failures += 1 }
             }
             lastFirst = actions.first.map(Self.canonical) ?? ""
+            var confirmedFinalCheck = false
             for (i, action) in actions.enumerated() {
                 guard !Task.isCancelled else { return }
                 // The user added something mid-batch: the rest of this plan may be outdated, re-plan first.
@@ -1709,6 +1719,9 @@ final class Agent: ObservableObject {
                     result = await perform(action, context: &context, modelProposed: true)
                     context.actionsSinceSnapshot += 1
                     if result.outcome.status == .unverified { unverifiedCount += 1 }
+                }
+                if kind == "verify", i == actions.count - 1, result.outcome.isConfirmed, !runDry {
+                    confirmedFinalCheck = true
                 }
                 if result.ok, !runDry { record(action) }
                 // Opening something was only a step if more work followed in it (see `keepsFrontApp`).
@@ -1791,6 +1804,13 @@ final class Agent: ObservableObject {
                 promptedTargetSearch = true
                 message = "The target may be below the current viewport. Scroll down one page in the same owned tab, then inspect the fresh controls. "
                     + "Use the requested label and scope. Do not substitute a similar control. If the target is still unavailable, report the blocker."
+                continue
+            }
+            if isDone, failures == 0, !cutShort, addedNotes.isEmpty, pendingVerification == nil,
+               TaskCompletionPolicy.staleVerificationSummary(say, confirmed: confirmedFinalCheck) {
+                reconcileVerification = true
+                message = "Results:\n" + results.joined(separator: "\n")
+                    + "\nA check succeeded after you wrote the answer. Reconcile it with the original request. Report only proven outcomes and any remaining blocker. Return done:true with a final say and an empty actions array. Do not repeat any input."
                 continue
             }
             if isDone, actions.isEmpty, TaskCompletionPolicy.reportsFailure(say) {

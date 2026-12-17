@@ -353,6 +353,13 @@ enum TaskCompletionPolicy {
             options: .regularExpression) != nil
     }
 
+    // The model writes its answer before a final verify action has finished polling.
+    static func staleVerificationSummary(_ summary: String, confirmed: Bool) -> Bool {
+        confirmed && summary.range(
+            of: #"(?i)^\s*(?:(?:i|we)\s+)?(?:couldn['’]?t|could not|cannot|can['’]?t|was unable to|were unable to|unable to|failed to)\s+(?:confirm|verify)\b"#,
+            options: .regularExpression) != nil
+    }
+
     static func shouldSearchBelow(_ summary: String, hasMoreBelow: Bool, alreadyPrompted: Bool) -> Bool {
         hasMoreBelow && !alreadyPrompted && reportsMissingTarget(summary)
     }

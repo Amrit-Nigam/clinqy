@@ -352,6 +352,10 @@ import CryptoKit
         check(TaskCompletionPolicy.reportsFailure("I couldn’t reliably identify the project-name input; the workflow is incomplete."),
               "an explicit inability to identify a control cannot report success")
         check(TaskCompletionPolicy.reportsFailure("I can’t confirm the Name field has been filled."), "explicitly unverified work cannot report success")
+        check(TaskCompletionPolicy.staleVerificationSummary("I couldn’t confirm the result.", confirmed: true), "reconcile a prewritten failure after confirmation")
+        check(!TaskCompletionPolicy.staleVerificationSummary("I couldn’t confirm the result.", confirmed: false), "failed verification remains a failure")
+        check(!TaskCompletionPolicy.staleVerificationSummary("I couldn't submit the form.", confirmed: true), "unrelated evidence cannot fix a failed submission")
+        check(!TaskCompletionPolicy.staleVerificationSummary("The page says I couldn't verify it.", confirmed: true), "quoted failure is not a stale summary")
         check(!TaskCompletionPolicy.reportsFailure("The page says ‘I couldn’t fill it.’"), "quoted page content is not a model failure")
         check(TaskCompletionPolicy.shouldSearchBelow("I don’t see the field", hasMoreBelow: true, alreadyPrompted: false), "a missing target gets one next-viewport search")
         check(!TaskCompletionPolicy.shouldSearchBelow("I don’t see the field", hasMoreBelow: true, alreadyPrompted: true), "missing-target recovery is bounded")

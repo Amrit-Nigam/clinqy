@@ -40,6 +40,9 @@ import Foundation
         let success = try records("success")
         check(success.filter { $0["argv"] != nil }.count == 2, "restarts preflight process only to disable inherited servers")
         check(success.filter { $0["method"] as? String == "thread/start" }.count == 1, "one persistent thread")
+        let start = success.first { $0["method"] as? String == "thread/start" }?["params"] as? [String: Any]
+        let instructions = start?["developerInstructions"] as? String ?? ""
+        check(instructions.contains("wait_agent") && instructions.contains("spawn agents"), "waiting and delegation stay with Clinqy")
         let launchArguments = success.compactMap { $0["argv"] as? [String] }
         check(launchArguments.allSatisfy { args in
             ["multi_agent", "multi_agent_v2", "multi_agent_v2_dynamic_tools", "runtime_agent_instances"].allSatisfy {
