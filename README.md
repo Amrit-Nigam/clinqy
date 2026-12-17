@@ -155,6 +155,10 @@ While a task runs, open its details in the chat to see the verified checklist an
 
 ### Choosing how to work
 
+On Mac, **Start session on send** opens a model session with your first message. **Continue session** reuses it when you return to that chat. Ask, Draft and Draw share a tool-free session. End the session before switching between text and automation or changing providers or models. **End session** closes the live connection and keeps the transcript. The next send can include recent chat history. Start a new chat for a blank context.
+
+Sessions last while Clinqy is running. Deleting a chat closes its session. Automation that accesses connection data releases its session afterward. Reviewed snapshots and scheduled requests run separately so they receive only their selected context.
+
 Choose a mode in the chat composer. **Ask** answers questions and **Draft** writes a copy you can review. Both use the configured model with conversation text and any explicit attachments. Clinqy bypasses desktop control, browser automation and scheduling for those turns. Attach up to five local UTF-8 documents, PDFs (up to 300 pages) or still images with readable text. The reader accepts up to 8 MB per file and 3 MB of extracted UTF-8 text per file. It scans all available text locally and selects up to 40,000 characters of passages across the files, prioritizing your question. On-device text recognition covers still images and up to 12 PDF pages without a text layer per request. Expand the sources under a reply to see the pages or sections included, missing text and OCR coverage. **Attach for follow-up** checks the original file for changes before adding it again. For new replies, click a citation such as `[D1 page 7]` or choose **Read excerpts**. Clinqy reopens the local file, checks the file and passage hashes and shows the selected passages. A matching location does not establish that the claim is correct. Locations outside the supplied material are marked **Not included**. Ask and Draft are unavailable with the Antigravity CLI because that transport cannot disable its own tools.
 
 Choose **Preview** beside Ask, Draft or Draw to inspect the selected excerpts and instructions. You can exclude earlier messages and agent details independently for this request. Sending the preview uses that text snapshot. Changes to the composer, provider or model require a fresh preview. The request and reply still appear in your chat. Text-only features require tools to be disabled. Codex requires app-server and never falls back to exec for these requests. Antigravity CLI is unavailable in text-only modes.
@@ -683,7 +687,7 @@ If `PROVIDER` isn't set (and there's no `--agy` / `USE_AGY=1`), Clinqy picks wha
 
 Notes:
 - **Use a vision model.** Clinqy sometimes sends a screenshot.
-- **Speed.** The Claude CLI, the Antigravity CLI (`agy`) and the HTTP APIs keep one conversation per task, so each turn costs only model time. Anthropic replies are prompt-cached, and only the newest screenshot is sent again. Codex CLI has no long-lived chat mode, so it starts once per turn and is noticeably slower.
+- **Speed.** Interactive Mac workspace chats reuse their model session across requests. Claude and Antigravity use streaming CLI processes. Codex app-server uses one thread per session. HTTP APIs and one-shot CLI transports send conversation context with each request, so earlier turns can still count toward usage.
 - **Effort.** `CLAUDE_EFFORT` and `AGY_EFFORT` also set the reasoning effort for models. On `agy` it applies to the Gemini models (`gemini-3.8-flash`, or a fixed `gemini-3.8-flash-low` / `-medium` / `-high` id); the Claude ids there don't take it.
 - **Antigravity and screenshots.** `agy`'s stream-json input is text only, so a screenshot goes to the model as a file it opens with its `view_file` tool: a screenshot turn costs one extra model round trip (about 4 s on Gemini Flash). The element list is text and costs nothing extra, which is why Clinqy only takes a screenshot when the list isn't enough. `agy models` shows which ids your account can use; `AGY_MODEL=gemini-3.8-flash` is the fastest, `sonnet` (the default) the better reasoner.
 - **Rate limits.** The system prompt is about 10k tokens. A free-tier OpenAI account (10k tokens/min) can't fit it on the larger models.
@@ -801,7 +805,7 @@ Other debug commands: `--run <bundle-id|-> "<task>"` (run from the terminal with
 Sources/Clinqy/
   Agent.swift        the loop: observe → LLM → act → report; actions, asking, history, memory
   AgentPrompt.swift  the system prompt (action vocabulary and rules)
-  Brain.swift        persistent `claude` (or `agy` with `--agy`) stream-json session, pre-warmed
+  Brain.swift        persistent `claude` (or `agy` with `--agy`) stream-json session, started on demand
   Providers.swift    other model services: Anthropic/OpenAI/Gemini/OpenRouter/Ollama APIs, Claude, Codex & Antigravity (agy) CLI
   AXEngine.swift     Accessibility: element trees, focus, typing, key combos
   Hand.swift         human-paced actions: Dock/Spotlight, address bar, clicks, typing

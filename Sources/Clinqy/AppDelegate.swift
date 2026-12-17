@@ -67,6 +67,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         playbackMonitor.stop()
+        Brain.endAllSessions()
         LiveCompanion.shared.close()
         defer { TaskPowerAssertions.shared.shutdown() }
         // Nothing of Clinqy's hidden screen may land on the user's when it goes with the app.
@@ -252,7 +253,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !Self.localPreview { linkCommand() }
         installEditMenu()
         dismissOnOutsideClick()
-        Brain.prewarm()
+        Brain.refreshProvider()
         // Vectors for memory and saved runs, in the background, so no request waits on embedding them: from the
         // retrieval model when it's downloaded (fetched once, in the background, the first time), else the system's.
         let texts = Memory.facts + ReplayCache.shared.all.map(\.request)
@@ -1967,7 +1968,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func sharedWindow() -> OnboardingWindow {
         if let onboarding { return onboarding }
         let window = OnboardingWindow(onFinish: { [weak self] destination in
-            Brain.prewarm()
+            Brain.refreshProvider()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
                 guard let self else { return }
                 switch destination {
@@ -1981,7 +1982,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.agent.submit(task, test: true)
         }, isRunning: { [weak self] in
             self?.agent.isRunning ?? false
-        }, providerChanged: { Brain.reloadModel() }, shortcutsChanged: { [weak self] in
+        }, providerChanged: { Brain.refreshProvider() }, shortcutsChanged: { [weak self] in
             self?.configureHotKeys()
         }, captureChanged: { [weak self] capturing in
             self?.setHotKeysEnabled(!capturing)

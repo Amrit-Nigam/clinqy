@@ -64,7 +64,16 @@ enum WorkspaceTextReply {
         """
     }
 
-    static func respond(prompt: String, mode: WorkspaceReplyMode, provider: Provider, requestedModel: String? = nil,
+    // One fixed, tool-free contract across all three reply formats.
+    private static let conversationSystem = """
+    Follow the mode header at the start of the latest turn. Only its matching instructions apply.
+    Ask: \(system(.ask))
+    Draft: \(system(.draft))
+    Draw: \(system(.draw))
+    """
+
+    @MainActor
+    static func respond(prompt: String, chat: UUID? = nil, mode: WorkspaceReplyMode, provider: Provider, requestedModel: String? = nil,
                         partial: @escaping @Sendable (String) -> Void) async throws -> String {
         guard mode != .act, supported(by: provider) else {
             throw Failure("This provider can’t disable its own tools. Choose a different model in Settings to use Ask, Draft or Draw.")
@@ -72,10 +81,12 @@ enum WorkspaceTextReply {
         try Task.checkCancellation()
         let model: String
         if let requestedModel { model = requestedModel }
-        else { model = await Brain.defaultModel(for: provider) }
-        let session = try AgySession(system: system(mode), model: model, provider: provider, requiresToolIsolation: true)
-        defer { session.close() }
-        let text = try await session.send(prompt, partial: partial).trimmingCharacters(in: .whitespacesAndNewlines)
+        else { model = Brain.defaultModel(for: provider) }
+        let (session, _) = try Brain.conversation(chat, provider: provider, model: model,
+            textSystem: chat == nil ? system(mode) : conversationSystem)
+        defer { if chat == nil { session.close() } }
+        let input = chat == nil ? prompt : "Mode: \(mode.rawValue)\n" + prompt
+        let text = try await session.send(input, partial: partial).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { throw Failure("The model returned an empty reply. Try again or check your provider.") }
         return text
     }

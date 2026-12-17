@@ -1271,10 +1271,18 @@ final class Agent: ObservableObject {
         guard !Task.isCancelled else { return }
         log("startup: observation + task memory \(Int(Date().timeIntervalSince(memoryStart) * 1000)) ms · \(historyContext.count) context chars")
         var session: AgySession
-        do { session = try Brain.session(model: modelOverride, provider: providerOverride) } catch { return finish(ok: false, error.localizedDescription) }
+        let chat = TaskStore.shared.record(taskRecordID)?.isScheduled == false ? workspaceID : nil
+        let continuing: Bool
+        do {
+            let provider = providerOverride ?? Provider.current
+            (session, continuing) = try Brain.conversation(chat, provider: provider,
+                model: modelOverride ?? Brain.defaultModel(for: provider))
+        } catch { return finish(ok: false, error.localizedDescription) }
         self.session = session
         defer {
-            session.close()
+            if let chat {
+                if usedConnectionContext { Brain.endSession(chat) }
+            } else { session.close() }
             thinkSession?.close()
             thinkSession = nil
         }
@@ -1283,7 +1291,7 @@ final class Agent: ObservableObject {
         defer { Task { await sourceCache.cancelAll() } }
         let workerProvider = session.sessionProvider
         let workerModel = Config.value("DELEGATE_MODEL") ?? FastLane.model ?? session.sessionModel
-        let workersEnabled = !["off", "0", "false", "no"].contains((Config.value("DELEGATION") ?? "on").lowercased())
+        let workersEnabled = chat == nil && !["off", "0", "false", "no"].contains((Config.value("DELEGATION") ?? "on").lowercased())
         let pool = DelegationPool(concurrency: Int(Config.value("DELEGATE_CONCURRENCY") ?? "3") ?? 3,
                                   timeout: min(300, max(10, Double(Config.value("DELEGATE_TIMEOUT") ?? "90") ?? 90))) { job, dependencies in
             try await DelegationWorker.run(job, dependencies: dependencies, parent: request,
@@ -1301,7 +1309,8 @@ final class Agent: ObservableObject {
             guard let thread = WorkspaceModel.shared.thread(workspaceID), thread.activeTask == taskRecordID else {
                 return finish(ok: false, "This chat is no longer available. Start a new request.")
             }
-            message += "\n" + thread.context(for: taskRecordID, includeHistory: includeWorkspaceHistory)
+            message += "\n" + thread.context(for: taskRecordID, includeHistory: includeWorkspaceHistory && !continuing)
+            if continuing { message = "New request in this chat. Prior approvals and screen observations have expired. Reinspect current state.\n" + message }
         }
         if NativeBackgroundCapability.enabled, runBackground, !isolatedBrowserJob, !existingBackgroundOnly {
             message += "\nNative background lane: open_app selects or launches (without activating) one non-terminal app; act in its pinned window with e-ids or x/y from its latest screenshot: click (left/right, single/double), type, set_value, choose, scroll, key, secondary_action. Hover, drag, modifier clicks and hidden apps need foreground. Browser work stays in owned browser tabs."
@@ -1311,9 +1320,9 @@ final class Agent: ObservableObject {
             ? "\nParallel delegation available: up to \(pool.concurrency) independent worker sessions, model \(workerModel). Split substantial independent research/analysis/drafting/review work with delegate, then continue your own work. Use collect(wait:true) when only worker results remain. Small tasks should stay direct."
             : "\nParallel delegation is disabled; carry out this task directly."
         let fast = FastLane(intro: message, leadModel: modelOverride ?? Brain.defaultModel(for: session.sessionProvider), provider: session.sessionProvider)
-        if let helper = fast.helperRoute { log("  \(helper)") }
+        if chat == nil, let helper = fast.helperRoute { log("  \(helper)") }
         defer { fast.close() }
-        message += fast.leadNote
+        message += chat == nil ? fast.leadNote : "\nUse this session only. Solve reasoning steps directly without think or delegate."
         if let open = TaskStore.shared.record(taskRecordID)?.openRequirements, !open.isEmpty {
             message += "\n\nRequirements recorded from the request (exact; each stays open until its own evidence exists):\n"
                 + open.map { "- \($0.kind.rawValue): \($0.text)" }.joined(separator: "\n")
@@ -1526,7 +1535,7 @@ final class Agent: ObservableObject {
                     if self.runID == measuredRunID { self.modelSeconds += ProcessInfo.processInfo.systemUptime - modelStart }
                     sink.finish()
                 }
-                if self.usedConnectionContext {
+                if chat != nil || self.usedConnectionContext {
                     fast.close()
                     return try await session.send(turnText, image: shot, partial: partial)
                 }
@@ -1559,7 +1568,7 @@ final class Agent: ObservableObject {
                     case .timeout: recoverable = true; restart = true
                     default: recoverable = false; restart = false
                     }
-                    if recoverable, ObservationRecoveryPolicy.canRetry(attempts: observationRecoveries) {
+                    if recoverable, !restart || chat == nil, ObservationRecoveryPolicy.canRetry(attempts: observationRecoveries) {
                         observationRecoveries += 1
                         if restart {
                             session.close()
@@ -5087,6 +5096,7 @@ final class Agent: ObservableObject {
             return .init(ok: true, summary: "screenshot attached next turn", effect: .look)
 
         case "think":
+            guard workspaceID == nil else { return fail("Solve this step directly in the current session.") }
             guard let question = action["question"] as? String, !question.isEmpty else { return fail("think needs a question") }
             let line = begin("Think it through")
             return end(line, await think(question))

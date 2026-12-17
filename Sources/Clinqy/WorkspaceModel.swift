@@ -162,6 +162,7 @@ final class WorkspaceModel: ObservableObject {
         guard let t = selected, !t.archived, db != nil, t.question == nil else { return false }
         return !t.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && (!t.busy || (t.attachments.isEmpty && (t.messages.last?.responseMode ?? .act) == .act))
     }
+    var onEndSession: (UUID) -> Void = { _ in }
     var onSend: ((WorkspaceThread, String) -> Void)?
     var onReviewedSend: ((WorkspaceInput.Review) -> Bool)?
 
@@ -479,6 +480,12 @@ final class WorkspaceModel: ObservableObject {
             selectedID = threads.first { !$0.archived }?.id
         }
     }
+    func endSession(_ id: UUID) {
+        guard thread(id)?.busy == false else { return }
+        objectWillChange.send()
+        onEndSession(id)
+    }
+
     func delete(_ id: UUID) {
         guard let db, thread(id)?.busy == false else { error = "Wait for this task to finish first."; return }
         guard !hasSchedules(id) else { error = "Remove this agent’s routines from Schedules before deleting it."; return }
@@ -489,6 +496,7 @@ final class WorkspaceModel: ObservableObject {
             }
         }
         catch { self.error = "Couldn’t delete this conversation."; return }
+        onEndSession(id)
         pending.removeValue(forKey: id)?.cancel()
         unsaved.remove(id)
         threads.removeAll { $0.id == id }

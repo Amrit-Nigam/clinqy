@@ -383,11 +383,14 @@ import Foundation
         check(WorkspaceModel(root: root).thread(a)?.draft.contains("abcdefghijk") == false, "persisted draft redacted")
         restored.toggleArchive(a)
         check(restored.thread(a)?.archived == true && restored.selectedID != a, "archive")
+        var endedChats = [UUID]()
+        restored.onEndSession = { endedChats.append($0) }
         restored.hasSchedules = { $0 == a }
         restored.delete(a)
         check(restored.thread(a) != nil, "owned schedules protected")
         restored.hasSchedules = { _ in false }
         restored.delete(a)
+        check(endedChats == [a], "only successful deletion ends the conversation session")
         check(WorkspaceModel(root: root).thread(a) == nil, "permanent chat deletion")
         check(fm.fileExists(atPath: root.appendingPathComponent(a.uuidString).path), "keep user documents")
         let reviews = WorkspaceModel(root: root.appendingPathComponent("reviews"))
@@ -405,6 +408,9 @@ import Foundation
         let docs = try WorkspaceDocuments.collect([excerpt], question: reviews.draft)
         let isolated = WorkspaceInput.make(originalReview, request: reviews.draft, documents: docs, history: false, preferences: false)
         let full = try WorkspaceInput.collect(originalReview, request: reviews.draft)
+        let continued = try WorkspaceInput.collect(originalReview, request: reviews.draft, history: false)
+        check(!continued.text.contains("Earlier answer") && continued.text.contains("Prefer trains") &&
+              continued.text.contains("Original document"), "continued session skips replay but keeps current preferences and files")
         check(full.text.contains("Earlier answer") && full.text.contains("Prefer trains") && full.text.contains("Original document"), "normal context includes recent chat, notes and file")
         check(!isolated.text.contains("Earlier") && !isolated.text.contains("Prefer trains") && !isolated.text.contains("Travel") && isolated.text.contains("Original document"), "preview context exclusions")
         let approved = WorkspaceInput.Review(original: originalReview, input: isolated, providerID: "sample", modelID: "one")

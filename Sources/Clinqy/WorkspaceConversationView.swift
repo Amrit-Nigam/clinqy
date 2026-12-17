@@ -537,6 +537,18 @@ struct WorkspaceConversationView: View {
                         .sheet(isPresented: $demo) { VisualSheet(visual: .cube) }
                 }
             }
+            if !thread.busy && !thread.archived {
+                HStack {
+                    Text(Brain.sessionConflict(thread.id, isolated: thread.mode != .act)
+                         ?? (Brain.ownsSession(thread.id) ? "Continue session" : "Start session on send"))
+                    if Brain.ownsSession(thread.id) {
+                        Button("End session") {
+                            model.endSession(thread.id)
+                        }.buttonStyle(.link)
+                        .help("Close the model session. Chat history stays available. Use a new chat for a blank context.")
+                    }
+                }.font(.caption).foregroundStyle(.secondary)
+            }
             if voice.draftOwner == thread.id {
                 HStack(spacing: 8) {
                     Image(systemName: "waveform").foregroundStyle(WorkspacePalette.tint)

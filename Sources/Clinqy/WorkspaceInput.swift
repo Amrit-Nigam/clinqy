@@ -26,9 +26,9 @@ struct WorkspaceInput {
         }
     }
 
-    static func collect(_ thread: WorkspaceThread, request: String) throws -> WorkspaceInput {
+    static func collect(_ thread: WorkspaceThread, request: String, history: Bool = true) throws -> WorkspaceInput {
         let documents = try WorkspaceDocuments.collect(thread.attachments, question: request)
-        return make(thread, request: request, documents: documents, history: true, preferences: true)
+        return make(thread, request: request, documents: documents, history: history, preferences: true)
     }
 
     static func make(_ thread: WorkspaceThread, request: String, documents: WorkspaceDocuments.Input,

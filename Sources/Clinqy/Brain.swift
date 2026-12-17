@@ -306,7 +306,8 @@ final class AgySession: @unchecked Sendable {
         }
         line.append(0x0A)
 
-        try Task.checkCancellation()
+        // Cancellation during payload encoding must also run onCancel and close the CLI.
+        // The continuation checks cancellation again under the lock before registering a turn.
         let reply: String = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<String, Error>) in
                 lock.lock()
@@ -576,7 +577,7 @@ final class AgySession: @unchecked Sendable {
 
 typealias ClaudeSession = AgySession
 
-/// Keeps one session started ahead of time so a request never waits for process startup.
+/// Interactive workspace sessions belong to a chat, independently of the worker running its task.
 @MainActor
 enum Brain {
     static func defaultModel(for provider: Provider = Provider.current) -> String {
@@ -600,57 +601,63 @@ enum Brain {
         }
     }
     static var model: String { defaultModel(for: Provider.current) }
-    private static var warm: AgySession?
-    private static var warmPrompt: String?
+    private struct Conversation {
+        let session: AgySession
+        let isolated: Bool
+    }
+    private static var conversations: [UUID: Conversation] = [:]
 
-    static func reloadModel() {
-        warm?.close()
-        warm = nil
-        prewarm()
+    static func refreshProvider() {
+        if Provider.resolvingAutomaticChoice { Task { await Provider.refreshLoginsAsync() } }
     }
 
-    static func prewarm() {
-        if Provider.resolvingAutomaticChoice {
-            Task {
-                await Provider.refreshLoginsAsync()
-                prepareSession()
-            }
-            return
-        }
-        prepareSession()
+    static func ownsSession(_ id: UUID) -> Bool { conversations[id] != nil }
+
+    static func hasSession(_ id: UUID) -> Bool {
+        conversations[id]?.session.isAlive == true
     }
 
-    private static func prepareSession() {
-        let prompt = AgentPrompt.controlSystem
+    static func sessionConflict(_ id: UUID, isolated: Bool) -> String? {
+        guard let existing = conversations[id] else { return nil }
+        if !existing.session.isAlive { return "Session disconnected" }
+        if existing.isolated != isolated { return "End session to change tool access" }
         let provider = Provider.current
-        let model = defaultModel(for: provider)
-        if let warm, warm.isAlive, warmPrompt == prompt,
-           warm.sessionProvider == provider, warm.sessionModel == provider.model(model) { return }
-        warm?.close()
-        warm = try? AgySession(system: prompt, model: model, provider: provider)
-        warmPrompt = prompt
+        if existing.session.sessionProvider != provider ||
+            existing.session.sessionModel != provider.model(defaultModel(for: provider)) {
+            return "End session to switch models"
+        }
+        return nil
     }
 
-    /// Hands out the warm session (or a fresh one) and starts warming the next.
+    static func endSession(_ id: UUID) {
+        conversations.removeValue(forKey: id)?.session.close()
+    }
+
+    static func endAllSessions() {
+        for id in Array(conversations.keys) { endSession(id) }
+    }
+
+    /// A nil ID deliberately isolates one-shot requests, including reviewed snapshots.
+    static func conversation(_ id: UUID?, provider: Provider, model: String,
+                             textSystem: String? = nil) throws -> (session: AgySession, continuing: Bool) {
+        let isolated = textSystem != nil
+        if let id, let existing = conversations[id] {
+            let session = existing.session
+            guard session.isAlive, existing.isolated == isolated,
+                  session.sessionProvider == provider, session.sessionModel == provider.model(model) else {
+                throw AgySession.BrainError.failed("The session stopped or uses another model or tool mode. End the session or start a new chat first.")
+            }
+            return (session, true)
+        }
+        let session = try AgySession(system: textSystem ?? AgentPrompt.controlSystem, model: model,
+                                     provider: provider, requiresToolIsolation: isolated)
+        if let id { conversations[id] = Conversation(session: session, isolated: isolated) }
+        return (session, false)
+    }
+
     static func session(model override: String? = nil, provider overrideProvider: Provider? = nil) throws -> AgySession {
-        let currentProvider = overrideProvider ?? Provider.current
-        let defaultM = defaultModel(for: currentProvider)
-        let effectiveModel = override ?? defaultM
-        // Another provider or model than the default: a session of its own, and the warm one stays for the next run.
-        if currentProvider != Provider.current || (override != nil && override != defaultM) {
-            return try AgySession(system: AgentPrompt.controlSystem, model: effectiveModel, provider: currentProvider)
-        }
-        let s: AgySession
-        // The model check is only a guard: Config is read once per process, so for agy it can't change under a session.
-        if let w = warm, w.isAlive, warmPrompt == AgentPrompt.controlSystem, w.sessionProvider == currentProvider, w.sessionModel == currentProvider.model(effectiveModel) {
-            s = w
-        } else {
-            warm?.close()
-            s = try AgySession(system: AgentPrompt.controlSystem, model: effectiveModel, provider: currentProvider)
-        }
-        warm = nil
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { prewarm() }
-        return s
+        let provider = overrideProvider ?? Provider.current
+        return try conversation(nil, provider: provider, model: override ?? defaultModel(for: provider)).session
     }
 
     /// Pulls the JSON object out of a reply, tolerating code fences or stray prose around it.

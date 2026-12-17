@@ -27,6 +27,7 @@ final class WorkspaceRuntime {
         model.openTasks = { TasksPanel.shared.show() }
         model.openToday = { [weak controller] in controller?.showToday() }
         model.hasSchedules = { id in Scheduler.all.contains { $0.workspaceID == id } || Scheduler.storageError != nil }
+        model.onEndSession = { Brain.endSession($0) }
         model.onSend = { [weak self] thread, prompt in self?.send(thread, request: prompt) }
         model.onReviewedSend = { [weak self] review in
             guard let self, !Safety.screenLocked, !Voice.shared.busy else { return false }
@@ -155,6 +156,10 @@ final class WorkspaceRuntime {
             if model.steer(thread.id, task: task, text: request) { agent.addContext(request) }
             return
         }
+        if let conflict = Brain.sessionConflict(thread.id, isolated: thread.mode != .act) {
+            model.error = conflict + ". Choose End session or start a new chat."
+            return
+        }
         if thread.mode != .act { respond(thread, request: request); return }
         var stripped = request
         let mode = ExecutionMode.parse(&stripped)
@@ -203,9 +208,11 @@ final class WorkspaceRuntime {
         textRuns[task] = Task { [weak self] in
             defer { self?.textRuns[task] = nil }
             do {
+                let chat = occurrence == nil && reviewedInput == nil ? id : nil
+                let includeHistory = chat.map { !Brain.hasSession($0) } ?? true
                 let extraction = Task.detached(priority: .userInitiated) {
                     if let reviewedInput { return reviewedInput.input }
-                    return try WorkspaceInput.collect(thread, request: request)
+                    return try WorkspaceInput.collect(thread, request: request, history: includeHistory)
                 }
                 let input = try await withTaskCancellationHandler {
                     try await extraction.value
@@ -223,7 +230,7 @@ final class WorkspaceRuntime {
                     }
                 }
                 defer { sink.finish(); display.cancel() }
-                let response = try await WorkspaceTextReply.respond(prompt: input.text, mode: thread.mode, provider: provider, requestedModel: reviewedInput?.modelID) { partial in
+                let response = try await WorkspaceTextReply.respond(prompt: input.text, chat: chat, mode: thread.mode, provider: provider, requestedModel: reviewedInput?.modelID) { partial in
                     if thread.mode != .draw { sink.yield(partial) }
                 }
                 try Task.checkCancellation()
