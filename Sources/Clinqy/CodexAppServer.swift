@@ -50,7 +50,7 @@ actor CodexAppServer {
     private static let disabledFeatures = ["apps", "plugins", "shell_tool", "unified_exec", "js_repl",
         "code_mode", "computer_use", "browser_use", "browser_use_external", "in_app_browser",
         "in_app_local_automation", "multi_agent", "multi_agent_v2", "multi_agent_v2_dynamic_tools",
-        "runtime_agent_instances", "hooks", "plugin_hooks", "codex_hooks",
+        "runtime_agent_instances", "sleep_tool", "hooks", "plugin_hooks", "codex_hooks",
         "image_generation", "imagegenext", "memory_tool", "apply_patch_freeform"]
 
     init(executable: String, arguments: [String] = [], system: String, model: String = "", effort: String? = nil, timeout: TimeInterval = 120) {

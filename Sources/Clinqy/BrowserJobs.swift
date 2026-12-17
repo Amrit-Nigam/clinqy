@@ -139,6 +139,9 @@ final class BrowserJobs: ObservableObject {
             guard let self, let job else { return }
             self.complete(job, answer: answer, ok: ok)
         }
+        if let parentID = job.parent, let parent = jobs.first(where: { $0.id == parentID }) {
+            worker.parentClickResult = ActionContract.parentClickResult(parent: parent.request, child: job.request)
+        }
         if job.parent == nil, BrowserTaskRouting.requestsParallel(job.request) {
             worker.parallelBrowserTasks = { [weak self, weak job] requests in
                 guard let self, let job else { return (false, "Task stopped") }

@@ -11,6 +11,14 @@ import CryptoKit
         let navigation = ["do": "open_url", "url": "https://example.org"]
         let resultWait = ["do": "wait", "for": "Report available"]
         check(ActionContract.clickResult(in: request) == "Report available", "retain explicitly requested result")
+        check(ActionContract.clickResult(in: "Click Run and wait for and verify the exact text “Finished”") == "Finished", "combined wait and verify")
+        let original = "Open https://example.org/a and " + request
+        let split = original + "\nOpen https://example.org/b and click Run and wait for “Finished”"
+        let rewritten = "Go to https://example.org/a and run the workflow"
+        check(ActionContract.parentClickResult(parent: split, child: rewritten) == "Report available", "preserve parent result despite paraphrasing")
+        check(ActionContract.parentClickResult(parent: split, child: rewritten + " https://example.org/b") == nil, "ambiguous child scope")
+        check(ActionContract.parentClickResult(parent: original + "\n" + original, child: rewritten) == nil, "duplicate original URL")
+        check(ActionContract.parentClickResult(parent: split, child: "Open https://example.org/aa") == nil, "a URL prefix does not match")
         check(ActionContract.clickResult(in: "Tap Export and wait for \"Ready\".") == "Ready", "straight quotes")
         check(ActionContract.clickResult(in: "Wait for “Go” then click Go") == nil, "prerequisite is not a result")
         check(ActionContract.clickResult(in: "Click Print, wait for “Busy” to disappear") == nil, "negative condition")

@@ -8,7 +8,7 @@ enum ActionContract {
     /// to wait for a message to disappear is a different task.
     static func clickResult(in request: String) -> String? {
         let task = request.components(separatedBy: "\n\nPrevious Telegram task").first ?? request
-        guard let match = task.range(of: #"\bwait\s+for\s+(?:the\s+)?(?:exact\s+)?(?:text\s+)?["“][^"“”\r\n]{1,180}["”]"#,
+        guard let match = task.range(of: #"\bwait\s+for\s+(?:and\s+verify\s+)?(?:the\s+)?(?:exact\s+)?(?:text\s+)?["“][^"“”\r\n]{1,180}["”]"#,
                                      options: [.caseInsensitive, .regularExpression]),
               task[..<match.lowerBound].range(of: #"\b(?:click|tap)\b"#, options: [.caseInsensitive, .regularExpression]) != nil,
               task.range(of: #"\b(?:never|without|avoid|not|don['’]t|unless|if|or)\s+(?:click|tap|wait)\b"#,
@@ -17,6 +17,22 @@ enum ActionContract {
               let quote = task[match].firstIndex(where: { $0 == "\"" || $0 == "“" }) else { return nil }
         let target = task[task.index(after: quote)..<match.upperBound].dropLast().trimmingCharacters(in: .whitespaces)
         return target.isEmpty ? nil : target
+    }
+
+    /// A coordinator may paraphrase the user's individual lines. Preserve a
+    /// result requirement only when the child maps to one unique original URL.
+    /// This never adds actions or changes the child's navigation target.
+    static func parentClickResult(parent: String, child: String) -> String? {
+        func url(_ text: String) -> String? {
+            guard let range = text.range(of: #"https?://[^\s]+"#, options: [.caseInsensitive, .regularExpression]),
+                  text[range.upperBound...].range(of: #"https?://"#, options: [.caseInsensitive, .regularExpression]) == nil else { return nil }
+            return String(text[range])
+        }
+        guard let link = url(child) else { return nil }
+        let current = parent.components(separatedBy: "\n\nPrevious Telegram task").first ?? parent
+        let lines = current.components(separatedBy: .newlines).filter { url($0) == link }
+        guard lines.count == 1 else { return nil }
+        return clickResult(in: lines[0])
     }
 
     /// A first-turn navigation followed by a result wait can omit the interaction

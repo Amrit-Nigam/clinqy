@@ -44,6 +44,7 @@ import Foundation
         let instructions = start?["developerInstructions"] as? String ?? ""
         check(instructions.contains("wait_agent") && instructions.contains("spawn agents"), "waiting and delegation stay with Clinqy")
         let launchArguments = success.compactMap { $0["argv"] as? [String] }
+        check(launchArguments.allSatisfy { $0.contains("features.sleep_tool=false") }, "Codex cannot sleep instead of returning a Clinqy wait")
         check(launchArguments.allSatisfy { args in
             ["multi_agent", "multi_agent_v2", "multi_agent_v2_dynamic_tools", "runtime_agent_instances"].allSatisfy {
                 args.contains("features." + $0 + "=false")

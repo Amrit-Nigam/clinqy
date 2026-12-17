@@ -176,6 +176,7 @@ final class Agent: ObservableObject {
     /// submission's own receipt). It runs on the main agent next, never as an isolated browser job.
     var enqueueBackgroundRequest: ((String, Bool, Provider?, String?) -> Bool)?
     var parallelBrowserTasks: (([String]) async -> (ok: Bool, summary: String))?
+    var parentClickResult: String?
     private(set) var completedBrowserTab: BrowserBridge.TabInfo?
     var browserTab: BrowserBridge.TabInfo? {
         if let context = executionContext { return TaskExecution.$current.withValue(context) { Background.tab ?? completedBrowserTab } }
@@ -1331,7 +1332,7 @@ final class Agent: ObservableObject {
         var promptedFirstNavigation = false
         var reconcileVerification = false
         var requestedResult = Background.active && parallelBrowserTasks == nil && !runDry
-            ? ActionContract.clickResult(in: request) : nil
+            ? (parentClickResult ?? ActionContract.clickResult(in: request)) : nil
         var resultTab: BrowserBridge.TabInfo?
         var resultDeadline = Date.distantPast
         var attemptedClick = false
@@ -1836,7 +1837,7 @@ final class Agent: ObservableObject {
             if isDone, failures == 0, !cutShort, addedNotes.isEmpty, pendingVerification == nil,
                !reconciledResult, let expected = requestedResult, let target = resultTab, let page = context.page,
                target.id == page.tabId, target.connection == page.connection,
-               TaskCompletionPolicy.staleVerificationSummary(say, confirmed: true) || say.range(of: #"(?i)\b(?:did not|didn['’]t|hasn['’]t|has not|never) (?:appear|show|finish|complete)\b"#, options: .regularExpression) != nil {
+               TaskCompletionPolicy.staleVerificationSummary(say, confirmed: true) || say.range(of: #"(?i)\b(?:(?:did not|didn['’]t|hasn['’]t|has not|never) (?:appear|show|finish|complete)|(?:was|is) not (?:confirmed|verified|visible))\b"#, options: .regularExpression) != nil {
                 let currentID = runID
                 let found = await confirmedResult(expected, on: page, until: resultDeadline)
                 guard isRunning, !Task.isCancelled, currentID == runID else { return }
