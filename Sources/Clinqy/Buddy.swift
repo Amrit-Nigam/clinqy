@@ -30,7 +30,13 @@ final class Buddy {
     var qaMode = false { didSet { wake() } }
     /// A background run nobody is watching: the buddy doesn't fly to clicks in windows the user can't see.
     var quiet = false
-    var suppressed = false { didSet { stages.forEach { $0.window.alphaValue = suppressed ? 0 : 1 } } }
+    var suppressed = false {
+        didSet {
+            guard oldValue != suppressed else { return }
+            stages.forEach { $0.window.alphaValue = suppressed ? 0 : 1 }
+            wake()
+        }
+    }
     var tint: NSColor?
     var parkingSlot: Int?
     private var disposed = false
@@ -58,7 +64,7 @@ final class Buddy {
     private var fast = false
     private var stillSince: CFTimeInterval?
     private var mouseMonitors: [Any] = []
-    private var screenObserver: NSObjectProtocol?
+    private var observers: [NSObjectProtocol] = []
 
     // Motion, in global top-left coordinates (CGEvent space). `pos` is the triangle's tip.
     private var pos = CGPoint(x: 400, y: 400)
@@ -82,6 +88,23 @@ final class Buddy {
     private var bubbleWidth: CGFloat = 0
     private var bubbleTimer: Timer?
     private var mark: Mark?
+    private let annotationTracker = NativeAnnotationTracker()
+    private let guideTracker = NativeAnnotationTracker()
+
+    /// Read-only walkthroughs have a separate layer. Ending a guide must not erase another
+    /// task's drawings or alter its cursor state.
+    func pointForGuide(_ control: UIElementInfo, in window: NativeWindowObservation) async -> Bool {
+        guard !quiet, !suppressed, !disposed, !stages.isEmpty else { return false }
+        let mark = NativeAnnotation(shape: .highlight, label: nil, from: .element(control), to: nil)
+        return await guideTracker.start([mark], in: window) { [weak self] drawings in
+            self?.stages.forEach { $0.drawGuide(drawings, inside: window.frame) }
+        }
+    }
+
+    func clearGuide() {
+        guideTracker.clear()
+        stages.forEach { $0.drawGuide([], inside: .zero) }
+    }
     /// 0 = beside the mouse, 1 = floated up off-stage (the mouse went idle or the user is typing).
     private var offstage: CGFloat = 0
 
@@ -115,9 +138,10 @@ final class Buddy {
         rebuildStages()
         let m = Self.mouse()
         pos = CGPoint(x: m.x + Self.offset.dx, y: m.y + Self.offset.dy)
-        screenObserver = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
-                                               object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.rebuildStages() }
+        observers = [NSApplication.didChangeScreenParametersNotification, PlaybackMode.didChange].map { name in
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.rebuildStages() }
+            }
         }
         setRate(fast: true)
     }
@@ -137,7 +161,7 @@ final class Buddy {
     deinit {
         timer?.invalidate()
         bubbleTimer?.invalidate()
-        if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
+        observers.forEach(NotificationCenter.default.removeObserver)
         for monitor in mouseMonitors { NSEvent.removeMonitor(monitor) }
     }
 
@@ -296,6 +320,7 @@ final class Buddy {
         tail.x = min(max(tail.x, screen.minX + 30), screen.maxX - 220)
         tail.y = min(max(tail.y, screen.minY + 40), screen.maxY - 60)
         await travel(to: tail)
+        guard !Task.isCancelled else { return }
         mark = Mark(rect: rect, tail: tail, began: CACurrentMediaTime(), seed: CGFloat.random(in: 0...(2 * .pi)),
                     mouse: Self.mouse())
         wake()
@@ -303,7 +328,23 @@ final class Buddy {
         if let label, !label.isEmpty { bubble(label, for: 3) }
     }
 
-    func clearMark() { mark = nil; wake() }
+    func showAnnotations(_ marks: [NativeAnnotation], in window: NativeWindowObservation) async -> Bool {
+        guard !quiet, !suppressed, !disposed, !stages.isEmpty else { return false }
+        let shown = await annotationTracker.start(marks, in: window) { [weak self] drawings in
+            self?.stages.forEach { $0.drawAnnotations(drawings, inside: window.frame) }
+        }
+        if shown { mark = nil; highlight = nil; wake() }
+        return shown
+    }
+
+    func invalidateScreenshotAnnotations() { annotationTracker.invalidateScreenshotAnchors() }
+
+    func clearMark() {
+        mark = nil
+        annotationTracker.clear()
+        stages.forEach { $0.drawAnnotations([], inside: .zero) }
+        wake()
+    }
 
     /// Fades out the frame around the element just used (the UI has usually moved on).
     func clearHighlight() { highlight = nil; wake() }
@@ -442,22 +483,31 @@ final class Buddy {
             qa: qaMode,
             flash: flash.flatMap { now - $0.1 < 0.7 ? ($0.0, now - $0.1) : nil },
             offstage: offstage)
-        for stage in stages { stage.render(frame, bubbleWidth: &bubbleWidth, dt: dt) }
+        let visible = !suppressed && !(leave && offstage > 0.995 && ripples.isEmpty && highlightAlpha < 0.005 && !typing)
+        for stage in stages {
+            if visible { stage.render(frame, bubbleWidth: &bubbleWidth, dt: dt) }
+            stage.setCursorVisible(visible)
+        }
     }
 
     func dismiss() {
         disposed = true
+        guideTracker.clear()
+        annotationTracker.clear()
         timer?.invalidate(); timer = nil
         bubbleTimer?.invalidate(); bubbleTimer = nil
         mouseMonitors.forEach(NSEvent.removeMonitor); mouseMonitors = []
-        if let screenObserver { NotificationCenter.default.removeObserver(screenObserver); self.screenObserver = nil }
+        observers.forEach(NotificationCenter.default.removeObserver)
+        observers.removeAll()
         finishFlight()
         stages.forEach { $0.window.orderOut(nil) }
     }
 
     private func rebuildStages() {
+        guideTracker.clear()
+        annotationTracker.clear()
         stages.forEach { $0.window.orderOut(nil) }
-        stages = NSScreen.screens.map(Stage.init)
+        stages = PlaybackMode.enabled ? [] : NSScreen.screens.map(Stage.init)
         stages.forEach { $0.window.alphaValue = suppressed ? 0 : 1 }
         wake()
     }
@@ -521,6 +571,8 @@ enum Palette {
 private final class Stage {
     let window: NSWindow
     private let origin: CGPoint
+    private let annotations = NativeAnnotationLayer()
+    private let guide = NativeAnnotationLayer()
     private let root = CALayer()
     private let body = CALayer()          // positioned at the tip, rotated to the heading
     private let streak = CAShapeLayer()   // short tapered trail while moving
@@ -575,6 +627,10 @@ private final class Stage {
         root.insertSublayer(streak, at: 0)
         let scale = screen.backingScaleFactor
         root.contentsScale = scale
+        annotations.contentsScale = scale
+        root.addSublayer(annotations)
+        guide.contentsScale = scale
+        root.addSublayer(guide)
 
         focusRing.fillColor = nil
         focusRing.lineWidth = 2
@@ -686,8 +742,32 @@ private final class Stage {
         text.foregroundColor = NSColor.white.cgColor
         text.truncationMode = .end
         bubble.addSublayer(text)
+    }
 
-        window.orderFrontRegardless()
+    private var cursorVisible = false
+
+    func setCursorVisible(_ visible: Bool) {
+        guard visible != cursorVisible else { return }
+        cursorVisible = visible
+        updateVisibility()
+    }
+
+    // An invisible full-display panel should leave the window stack entirely.
+    // Guides and annotations have independent lifetimes, including while the cursor sleeps.
+    private func updateVisibility() {
+        let visible = cursorVisible || annotations.sublayers?.isEmpty == false || guide.sublayers?.isEmpty == false
+        if visible && !window.isVisible { window.orderFrontRegardless() }
+        if !visible && window.isVisible { window.orderOut(nil) }
+    }
+
+    func drawAnnotations(_ drawings: [NativeAnnotation.Drawing], inside targetWindow: CGRect) {
+        annotations.draw(drawings, inside: targetWindow, on: CGRect(origin: origin, size: root.bounds.size))
+        updateVisibility()
+    }
+
+    func drawGuide(_ drawings: [NativeAnnotation.Drawing], inside targetWindow: CGRect) {
+        guide.draw(drawings, inside: targetWindow, on: CGRect(origin: origin, size: root.bounds.size))
+        updateVisibility()
     }
 
     func render(_ f: Frame, bubbleWidth: inout CGFloat, dt: CGFloat) {

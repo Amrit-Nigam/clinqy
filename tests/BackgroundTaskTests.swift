@@ -10,6 +10,30 @@ enum Secrets { static func mask(_ text: String) -> String { text.replacingOccurr
         var checks = 0
         func check(_ value: Bool, _ label: String) { precondition(value, label); checks += 1 }
         let store = TaskStore(file: file)
+        let modeDB = root.appendingPathComponent("mode.sqlite")
+        let modes = TaskStore(file: modeDB)
+        let protected = modes.enqueue("Open Notes", source: .mac, foregroundForbidden: true)!
+        let reopened = TaskStore(file: modeDB)
+        check(reopened.record(protected)?.foregroundForbidden == true, "background-only constraint survives reopening")
+        let rejected = reopened.enqueue("Inspect fixture", source: .mac, background: false, foregroundForbidden: true)!
+        check(reopened.record(rejected)?.background == true, "explicit prohibition wins over foreground preference")
+        check(!reopened.update(protected, background: false), "stored constraint blocks foreground transition")
+        let photoDB = root.appendingPathComponent("photo.sqlite")
+        let media = TaskStore(file: photoDB)
+        let photo = media.enqueue("Send one photo", source: .telegram)!
+        check(media.start(photo), "starts Telegram photo task")
+        check(media.beginAction(photo, kind: "image"), "reserves external delivery before sending")
+        check(media.endAction(photo, kind: "image", outcome: .uncertain, completedSteps: 0), "lost acknowledgment leaves durable evidence")
+        let pendingPhoto = media.record(photo)?.pendingActionID
+        check(media.endAction(photo, kind: "read", outcome: .uncertain, completedSteps: 0, actionID: UUID()),
+              "records an unsuccessful inspection")
+        check(media.record(photo)?.pendingActionID == pendingPhoto && media.record(photo)?.unverifiedAction == "image",
+              "an unjournaled inspection cannot overwrite a pending external send")
+        check(media.finish(photo, ok: false, answer: "Photo outcome unknown"), "unconfirmed run can publish a result")
+        let recoveredPhoto = TaskStore(file: photoDB)
+        check(recoveredPhoto.requestResume(photo), "explicitly resumed photo task retains identity")
+        check(recoveredPhoto.start(photo) && !recoveredPhoto.beginAction(photo, kind: "image"),
+              "resuming after a lost photo acknowledgment cannot dispatch a second photo")
         let id = store.enqueue("Submit a sample form", source: .telegram, conversationID: 42)!
         check(store.start(id), "starts persisted task")
         check(store.beginAction(id, kind: "click"), "writes checkpoint before action")
@@ -114,12 +138,43 @@ enum Secrets { static func mask(_ text: String) -> String { text.replacingOccurr
         check(BackgroundPolicy.viewportPoint(x: 1000, y: 500, image: CGSize(width: 2000, height: 1250), viewport: CGSize(width: 1000, height: 625)) == CGPoint(x: 500, y: 250), "device-pixel screenshot halves to CSS pixels")
         check(BackgroundPolicy.viewportPoint(x: 400, y: 250, image: CGSize(width: 800, height: 500), viewport: CGSize(width: 1600, height: 1000)) == CGPoint(x: 800, y: 500), "downscaled screenshot scales up")
         check(BackgroundPolicy.viewportPoint(x: 900, y: 10, image: CGSize(width: 800, height: 500), viewport: CGSize(width: 1600, height: 1000)) == nil, "outside the image refused")
-        check(BackgroundPolicy.screenshotStillCurrent(shotTab: 7, shotDocument: "d1", shotViewport: CGSize(width: 1280, height: 800), shotScrollY: 120,
-                                                      pageTab: 7, pageDocument: "d1", pageViewport: CGSize(width: 1280, height: 800), pageScrollY: 120), "same tab, document and scroll is current")
-        check(!BackgroundPolicy.screenshotStillCurrent(shotTab: 7, shotDocument: "d1", shotViewport: CGSize(width: 1280, height: 800), shotScrollY: 120,
-                                                       pageTab: 7, pageDocument: "d1", pageViewport: CGSize(width: 1280, height: 800), pageScrollY: 400), "scrolled since the screenshot is stale")
-        check(!BackgroundPolicy.screenshotStillCurrent(shotTab: 7, shotDocument: "d1", shotViewport: CGSize(width: 1280, height: 800), shotScrollY: 0,
-                                                       pageTab: 8, pageDocument: "d1", pageViewport: CGSize(width: 1280, height: 800), pageScrollY: 0), "another tab's screenshot is stale")
+        let screenshotConnection = NSObject(), otherConnection = NSObject()
+        let screenshotViewport = CGSize(width: 1280, height: 800)
+        func screenshotObservation(connection: NSObject = screenshotConnection, tab: Int? = 7, document: String? = "d1",
+                                   snapshot: String? = "s1", viewport: CGSize? = nil, scrollY: Double = 120) -> BackgroundPolicy.BrowserObservation? {
+            BackgroundPolicy.BrowserObservation(connection: ObjectIdentifier(connection), tab: tab, document: document,
+                                                snapshot: snapshot, viewport: viewport ?? screenshotViewport, scrollY: scrollY)
+        }
+        let screenshot = BackgroundPolicy.BrowserScreenshot(observation: screenshotObservation()!,
+                                                           image: CGSize(width: 2560, height: 1600))
+        var authorization: BackgroundPolicy.BrowserScreenshot? = screenshot
+        check(BackgroundPolicy.consumeScreenshotPoint(&authorization, on: screenshotObservation(), actionsSinceSnapshot: 0,
+                                                       x: 1000, y: 500) == CGPoint(x: 500, y: 250),
+              "the current screenshot authorizes one coordinate input using its actual encoded dimensions")
+        check(BackgroundPolicy.consumeScreenshotPoint(&authorization, on: screenshotObservation(), actionsSinceSnapshot: 0,
+                                                       x: 1000, y: 500) == nil,
+              "another click needs fresh screenshot pixels")
+        authorization = screenshot
+        check(BackgroundPolicy.consumeScreenshotPoint(&authorization, on: screenshotObservation(), actionsSinceSnapshot: 1,
+                                                       x: 1000, y: 500) == nil,
+              "an intervening action retires screenshot coordinates even when the observation token and viewport are unchanged")
+        check(authorization == nil, "refusal after an intervening action cannot leave reusable pixels")
+        check(screenshotObservation(document: nil) == nil && screenshotObservation(snapshot: nil) == nil
+              && screenshotObservation(document: "") == nil && screenshotObservation(snapshot: "") == nil,
+              "absent document or snapshot tokens never authorize coordinates")
+        for replacement in [screenshotObservation(connection: otherConnection), screenshotObservation(tab: 8),
+                            screenshotObservation(document: "d2"), screenshotObservation(snapshot: "s2"),
+                            screenshotObservation(viewport: CGSize(width: 1279, height: 800)), screenshotObservation(scrollY: 400), nil] {
+            authorization = screenshot
+            check(BackgroundPolicy.consumeScreenshotPoint(&authorization, on: replacement, actionsSinceSnapshot: 0,
+                                                           x: 1000, y: 500) == nil,
+                  "a different or missing browser observation rejects screenshot coordinates")
+            check(authorization == nil, "a refused coordinate attempt also retires its screenshot")
+        }
+        authorization = screenshot
+        check(BackgroundPolicy.consumeScreenshotPoint(&authorization, on: screenshotObservation(), actionsSinceSnapshot: 0,
+                                                       x: 2560, y: 500) == nil,
+              "the screenshot's pixel boundary cannot target the page")
         check(BackgroundPolicy.route(["do":"tab","op":"list"], hasWorkerPage: false, allowTabDiscovery: true) == .browser, "explicit existing-tab request can discover URLs before opening a task page")
         if case .attention = BackgroundPolicy.route(["do":"tab","op":"list"], hasWorkerPage: false) {
             check(true, "ordinary workers cannot discover personal tabs")

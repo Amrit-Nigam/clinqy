@@ -6,6 +6,7 @@ enum Stats {
     struct LogRun {
         struct Turn { let n: Int; let at: Double; let modelMs: Int; var actMs = 0 }
         var request: String
+        var id: String?
         var turns: [Turn] = []
         var steps: [(at: Double, text: String)] = []
         var stepFailures: [String] = []
@@ -25,16 +26,21 @@ enum Stats {
     /// to the next model call (next turn's time minus its model ms), or to the end of the run for the last turn.
     static func parse(_ log: String) -> [LogRun] {
         var runs: [LogRun] = []
+        var positions: [String: Int] = [:]
         for raw in log.split(separator: "\n", omittingEmptySubsequences: true) {
             let line = String(raw)
             if line.hasPrefix("=== ") {
-                runs.append(LogRun(request: String(line.dropFirst(4))))
+                let (id, request) = splitRunID(String(line.dropFirst(4)))
+                if let id { positions[id] = runs.count }
+                runs.append(LogRun(request: request, id: id))
                 continue
             }
             guard !runs.isEmpty, let m = stamp.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
                   let at = Double(line[Range(m.range(at: 1), in: line)!]) else { continue }
-            let text = String(line[Range(m.range(at: 2), in: line)!])
-            var run = runs.removeLast()
+            let (id, text) = splitRunID(String(line[Range(m.range(at: 2), in: line)!]))
+            // Rotation can leave tagged lines whose run header was in the old file.
+            guard let index = id == nil ? runs.indices.last : id.flatMap({ positions[$0] }) else { continue }
+            var run = runs[index]
             if let t = turnLine.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
                let n = Int(text[Range(t.range(at: 1), in: text)!]), let ms = Int(text[Range(t.range(at: 2), in: text)!]) {
                 run.turns.append(.init(n: n, at: at, modelMs: ms))
@@ -49,7 +55,7 @@ enum Stats {
             } else if text.hasPrefix("    click: ") {
                 run.clicks.append(String(text.dropFirst(11)))
             }
-            runs.append(run)
+            runs[index] = run
         }
         for r in runs.indices {
             let turns = runs[r].turns
@@ -59,6 +65,12 @@ enum Stats {
             }
         }
         return runs
+    }
+
+    private static func splitRunID(_ text: String) -> (String?, String) {
+        guard text.hasSuffix("]"), let tag = text.range(of: " [run:", options: .backwards),
+              let id = UUID(uuidString: String(text[tag.upperBound..<text.index(before: text.endIndex)])) else { return (nil, text) }
+        return (id.uuidString, String(text[..<tag.lowerBound]))
     }
 
     /// Groups similar messages: quoted text, numbers and ids don't make a different reason.
@@ -138,9 +150,14 @@ enum Stats {
         }
         // The same runs in agent.log, matched newest-first by request, for per-turn timings and failure reasons.
         var pool = logRuns.filter { $0.end != nil }
+        let byID = Dictionary(pool.compactMap { run in run.id.map { ($0, run) } }, uniquingKeysWith: { _, last in last })
         var matched: [LogRun] = []
         for row in rows.reversed() {
-            let req = (row["request"] as? String) ?? ""
+            if let id = row["run_id"] as? String {
+                if let run = byID[id] { matched.append(run) }
+                continue
+            }
+            guard let req = row["request"] as? String, !req.isEmpty else { continue }
             if let i = pool.lastIndex(where: { $0.request.hasPrefix(req) || $0.request.hasPrefix("[dry run] " + req) }) {
                 matched.append(pool.remove(at: i))
                 pool = Array(pool[..<i])   // log order matches run order: older runs only from here

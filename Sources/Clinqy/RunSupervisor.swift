@@ -160,6 +160,11 @@ final class RunSupervisor {
 
     struct Entry: Equatable {
         let id: UUID
+        // A resumed task can reuse its durable ID. Local controls are scoped to
+        // one registration lifetime, even across pause/resume/pause cycles.
+        let attemptID = UUID()
+        var revision: UInt64 = 0
+        var stopRequested = false
         var source: RunSource
         var title: String
         var background: Bool
@@ -192,6 +197,7 @@ final class RunSupervisor {
     }
 
     private func changed(_ id: UUID) {
+        entries[id]?.revision &+= 1
         onChange(id)
         changes.send(id)
         NotificationCenter.default.post(name: Self.didChange, object: self, userInfo: ["run": id])
@@ -232,10 +238,21 @@ final class RunSupervisor {
 
     // MARK: Pause, resume, take over, hand back
 
+    /// Claim once before calling the owner, which may synchronously finish the run.
+    func requestStop(_ id: UUID, attemptID: UUID, stop: (UUID) -> Void) -> Bool {
+        guard let entry = entries[id], entry.attemptID == attemptID else { return false }
+        guard !entry.stopRequested else { return true }
+        entries[id]?.stopRequested = true
+        stop(id)
+        if entries[id]?.attemptID == attemptID { changed(id) }
+        return true
+    }
+
     /// Applies a remote/local control command. Returns the transition, or nil when it doesn't apply.
     @discardableResult
     func apply(_ command: RunControl.Command, to id: UUID?) -> RunControl.Transition? {
-        guard let id, var entry = entries[id], let transition = entry.control.apply(command) else { return nil }
+        guard let id, var entry = entries[id], !entry.stopRequested,
+              let transition = entry.control.apply(command) else { return nil }
         entry.control = transition.state
         if transition.reobserve { entry.reobserve = true }
         entries[id] = entry

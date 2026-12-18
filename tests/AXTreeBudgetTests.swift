@@ -8,6 +8,18 @@ import Foundation
         .init(visit: v, parent: parent, role: role, label: label, enabled: enabled, visible: visible, inCollection: coll, inDialog: dialog, isInput: input)
     }
     static func main() {
+        check(AXLabelFallback.name(isInput: true, value: "Old name", relatedTitle: { "Contact name" }) == "Contact name",
+              "a populated field keeps its associated name")
+        check(AXLabelFallback.name(isInput: true, value: "New name", relatedTitle: { "Contact name" }) == "Contact name",
+              "editing the value cannot rename an associated field")
+        check(AXLabelFallback.name(isInput: true, value: "Existing text", relatedTitle: { "   " }) == "Existing text",
+              "an unusable association preserves the existing unnamed-field fallback")
+        check(AXLabelFallback.name(isInput: false, value: "Row content", relatedTitle: { "Column heading" }) == "Row content",
+              "non-field elements retain their existing names")
+        check(AXLabelFallback.relatedTitle(role: "AXStaticText", title: nil, value: "Contact name") == "Contact name",
+              "static caption text can supply a linked label")
+        check(AXLabelFallback.relatedTitle(role: "AXTextField", title: nil, value: "Private field value") == nil,
+              "another editable control cannot supply its stored value as a linked label")
         // Big list early, button late: the button survives the budget.
         var nodes = (0..<300).map { node($0 + 1, parent: 0, "AXRow", "row \($0)", coll: true) }
         nodes.append(node(999, parent: 0, "AXButton", "Send"))
@@ -33,6 +45,6 @@ import Foundation
         // Prune empty disabled nodes, keep disabled labelled controls and disabled inputs.
         let dis = [node(1, "AXButton", "", enabled: false), node(2, "AXButton", "Save", enabled: false), node(3, "AXTextField", "", enabled: false, input: true)]
         check(AXTreeBudget.compact(dis, limit: 50).keep == [1, 2], "empty disabled pruned")
-        print("PASS: \(checks) AX tree budget checks")
+        print("PASS: \(checks) AX label and tree budget checks")
     }
 }

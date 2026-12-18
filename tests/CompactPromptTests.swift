@@ -21,6 +21,15 @@ enum Config {
         precondition(ActionContract.matchingKinds("slider").contains("set_state"), "range capability is discoverable")
         precondition(ActionContract.matchingKinds("search").contains("look"), "observation search is discoverable")
         precondition(AgentPrompt.actionReference(for: ["set_state"]).contains("\"state\""), "deferred reference contains real range arguments")
+        let marks: [[String: Any]] = [["shape": "highlight", "id": "w2", "label": "Field"], ["shape": "line", "id": "w3", "to_id": "w4"]]
+        precondition(ActionContract.validate(["do": "annotate", "marks": marks]) == nil)
+        for invalid: [String: Any] in [
+            ["shape": "ring", "id": "w2", "x": 1], ["shape": "arrow", "id": "e2", "to_x": 4],
+            ["shape": "highlight", "x": true, "y": 3], ["shape": "ring", "id": "w2", "to_id": "w3"],
+            ["shape": "label", "id": "e1"], ["shape": "line", "id": "w-1"],
+        ] { precondition(ActionContract.validate(["do": "annotate", "marks": [invalid]]) != nil) }
+        precondition(ActionContract.validate(["do": "annotate", "marks": Array(repeating: marks[0], count: 9)]) != nil)
+        precondition(ActionContract.mayInspectWhilePending(["do": "annotate", "marks": marks]))
         Config.progressiveTools = false
         let prompt = AgentPrompt.compactControl
         precondition(prompt.utf8.count < 8_000, "compact control must fit the conservative input budget")

@@ -21,5 +21,6 @@ class Handler(BaseHTTPRequestHandler):
         if mode=='header' and fail: self.send_header('Retry-After','0.4')
         self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data)
 server=ThreadingHTTPServer(('127.0.0.1',0),Handler)
-open(sys.argv[1],'w').write(str(server.server_port))
+with open(sys.argv[1], 'w') as port:
+    port.write(str(server.server_port))
 server.serve_forever()

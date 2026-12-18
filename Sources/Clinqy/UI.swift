@@ -7,6 +7,14 @@ import SwiftUI
 final class CommandPanel: NSPanel {
     static let size = NSSize(width: 660, height: 460)
     private weak var agent: Agent?
+    private let shortcutKeys = CommandShortcutKeys()
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, let agent, isKeyWindow,
+           let editor = firstResponder as? NSTextView, editor.isFieldEditor, !editor.hasMarkedText(),
+           shortcutKeys.handle(event, agent: agent) { return }
+        super.sendEvent(event)
+    }
     private var previousApp: NSRunningApplication?
 
     init(agent: Agent, voice: Voice, onMic: @escaping () -> Void, onWatch: @escaping () -> Void = {},
@@ -25,7 +33,7 @@ final class CommandPanel: NSPanel {
         appearance = NSAppearance(named: .darkAqua)
         // Kept out of screen captures: Clinqy's screenshots and the user's screen shares show the app, not us.
         sharingType = CommandLine.arguments.contains("--ui-testing") ? .readOnly : .none
-        var view = CommandView(agent: agent, voice: voice, onMic: onMic, onClose: { [weak self] in self?.orderOut(nil) })
+        var view = CommandView(agent: agent, voice: voice, shortcutKeys: shortcutKeys, onMic: onMic, onClose: { [weak self] in self?.orderOut(nil) })
         view.onWatch = onWatch
         view.onCircle = onCircle
         contentView = NSHostingView(rootView: view)
@@ -36,7 +44,7 @@ final class CommandPanel: NSPanel {
         let wasVisible = isVisible
         agent?.inputPanelVisible = false
         super.orderOut(sender)
-        if wasVisible, NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid(),
+        if wasVisible, NSApp.keyWindow == nil, NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid(),
            let previousApp, !previousApp.isTerminated { previousApp.activate() }
     }
     override func cancelOperation(_ sender: Any?) { orderOut(nil) }
@@ -51,13 +59,14 @@ final class CommandPanel: NSPanel {
         }
         alphaValue = 0
         makeKeyAndOrderFront(nil)
-        NSAnimationContext.runAnimationGroup { $0.duration = 0.14; animator().alphaValue = 1 }
+        NSAnimationContext.runAnimationGroup { $0.duration = DS.duration(0.14); animator().alphaValue = 1 }
     }
 }
 
 /// A small click-through status capsule at the top of the screen while Clinqy works.
 final class IslandPanel: NSPanel {
     private var hideWork: DispatchWorkItem?
+    private var presentation = UUID()
 
     init(agent: Agent, voice: Voice) {
         super.init(contentRect: NSRect(x: 0, y: 0, width: 560, height: 60),
@@ -75,17 +84,24 @@ final class IslandPanel: NSPanel {
 
     override var canBecomeKey: Bool { false }
 
-    func show(for seconds: TimeInterval? = nil) {
-        hideWork?.cancel()
+    private func reposition() {
         if let screen = NSScreen.main {
             let f = screen.visibleFrame
-            setFrameOrigin(NSPoint(x: f.midX - frame.width / 2, y: f.maxY - frame.height - 6))
+            let top = f.maxY
+            setFrameOrigin(NSPoint(x: f.midX - frame.width / 2, y: top - frame.height - 6))
         }
+    }
+
+    func show(for seconds: TimeInterval? = nil) {
+        guard !PlaybackMode.enabled else { return }
+        hideWork?.cancel()
+        presentation = UUID()
+        reposition()
         if !isVisible {
             alphaValue = 0
             orderFrontRegardless()
         }
-        NSAnimationContext.runAnimationGroup { $0.duration = 0.18; animator().alphaValue = 1 }
+        NSAnimationContext.runAnimationGroup { $0.duration = DS.duration(0.18); animator().alphaValue = 1 }
         if let seconds {
             let work = DispatchWorkItem { [weak self] in self?.hide() }
             hideWork = work
@@ -95,8 +111,11 @@ final class IslandPanel: NSPanel {
 
     func hide() {
         hideWork?.cancel()
-        NSAnimationContext.runAnimationGroup({ $0.duration = 0.25; animator().alphaValue = 0 },
-                                             completionHandler: { [weak self] in self?.orderOut(nil) })
+        let retiring = presentation
+        NSAnimationContext.runAnimationGroup({ $0.duration = DS.duration(0.25); animator().alphaValue = 0 }) { [weak self] in
+            guard let self, self.presentation == retiring else { return }
+            self.orderOut(nil)
+        }
     }
 }
 
@@ -182,8 +201,12 @@ private enum DS {
     static let corner: CGFloat = 22
     static let hairline = Color.white.opacity(0.08)
     static let text = Color.white.opacity(0.92)
-    static let secondary = Color.white.opacity(0.55)
-    static let tertiary = Color.white.opacity(0.32)
+    static let secondary = Color.white.opacity(0.72)
+    static let tertiary = Color.white.opacity(0.57)
+
+    @MainActor static func duration(_ seconds: TimeInterval) -> TimeInterval {
+        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : seconds
+    }
 
     static func color(_ mood: Buddy.Mood) -> Color { Color(nsColor: Palette.color(for: mood)) }
 }
@@ -288,6 +311,7 @@ private struct Orb: View {
 struct CommandView: View {
     @ObservedObject var agent: Agent
     @ObservedObject var voice: Voice
+    @ObservedObject var shortcutKeys: CommandShortcutKeys
     @ObservedObject private var skills = Skills.shared
     @StateObject private var skillsTab = Hover()
     /// Starts Watch & Learn (set by the app delegate).
@@ -303,13 +327,16 @@ struct CommandView: View {
     let onMic: () -> Void
     let onClose: () -> Void
     @FocusState private var focused: Bool
-
-    private let suggestions = [
-        ("bubble.left.fill", "Say good morning to mom on WhatsApp"),
-        ("play.rectangle.fill", "Play lo-fi beats on YouTube"),
-        ("moon.fill", "Turn on dark mode"),
-        ("note.text", "Make a note: buy milk, eggs, bread"),
-    ]
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var submissionIssue: String?
+    private struct BackgroundApp: Identifiable {
+        let id: String
+        let name: String
+        let pid: pid_t
+    }
+    @State private var backgroundApp: BackgroundApp?
+    @State private var backgroundAppsExpanded = false
+    @State private var openApps: [BackgroundApp] = []
 
     private var mood: Buddy.Mood { voice.isListening ? .listening : agent.phase.mood }
 
@@ -318,7 +345,7 @@ struct CommandView: View {
         // Something newly selected or circled is a new task about it, not a correction of the last run.
         guard !agent.newTaskMode, !agent.isRunning, agent.question == nil, review.pending == nil, agent.phase == .failed,
               agent.selectedText == nil, agent.selectedFiles.isEmpty, agent.annotation == nil,
-              let last = history.entries.first, !last.ok, last.id != fix.dismissed,
+              let last = agent.finishedHistoryEntry, last.id == history.entries.first?.id, !last.ok, last.id != fix.dismissed,
               Date().timeIntervalSince(last.date) < 30 * 60, !last.request.hasPrefix("Dry run:") else { return nil }
         return last
     }
@@ -343,35 +370,150 @@ struct CommandView: View {
         return String(rest)
     }
 
+    private var acceptingNewRequest: Bool {
+        agent.newTaskMode || (!agent.isRunning && agent.question == nil && review.pending == nil)
+    }
+
+    private var canChooseBackgroundApp: Bool { acceptingNewRequest && fixable == nil }
+
+    private func refreshOpenApps() {
+        let running = NSWorkspace.shared.runningApplications.compactMap { app -> BackgroundApp? in
+            guard app.activationPolicy == .regular, !app.isTerminated, app.processIdentifier != getpid(),
+                  let id = app.bundleIdentifier, let name = app.cleanName else { return nil }
+            return BackgroundApp(id: id, name: name, pid: app.processIdentifier)
+        }
+        openApps = Dictionary(grouping: running, by: \.id).values.compactMap { matches in
+            matches.count == 1 ? matches.first : nil
+        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
     private func submitInput() {
-        if agent.newTaskMode { if agent.submitNewRequest(agent.input) { onClose() } }
-        else if review.pending != nil { review.decide(false, note: agent.input); agent.input = "" }
-        else if agent.question != nil { agent.answer(agent.input) }
-        else if agent.isRunning { agent.addContext(agent.input); onClose() }
-        else if let entry = fixable { submitFix(entry, agent.input) }
-        else { agent.submit(agent.input) }
+        guard !voice.isListening, !voice.isTranscribing, !voice.starting else { return }
+        if showingShortcuts {
+            let current = agent.input
+            if current.hasPrefix("@"), !current.contains(":"),
+               let row = shortcutKeys.selected, current.lowercased() == "@" + row.title.lowercased() {
+                submitInput(current)
+                return
+            }
+            if let row = shortcutKeys.selected, shortcutKeys.visibleInput == current {
+                chooseShortcut(row.action)
+                return
+            }
+            // Return may arrive before the next render. Never send a partial slash
+            // shortcut to the automation lane just because its row is not mounted yet.
+            if current.hasPrefix("/"), WorkspaceShortcut.parse(current) == nil {
+                if let row = CommandChoice.matches(current, chats: []).first { chooseShortcut(row.action) }
+                return
+            }
+        }
+        submitInput(agent.input)
+    }
+
+    private func chooseShortcut(_ action: CommandChoice.Action) {
+        guard showingShortcuts else { return }
+        switch action {
+        case .fill(let value): agent.input = value; focused = true
+        case .open(let value): submitInput(value)
+        }
+    }
+
+    private func reviewFiles(_ request: String, files: [URL]) {
+        guard canChooseBackgroundApp, backgroundApp == nil, !voice.busy, !Safety.screenLocked,
+              files == agent.selectedFiles, files.allSatisfy(\.isFileURL), let app = NSApp.delegate as? AppDelegate else { return }
+        let model = WorkspaceModel.shared
+        if model.create(name: "New chat", instructions: "", memory: "", mode: .ask, starter: request) {
+            model.attachments = files
+            model.flush()
+            agent.newTaskMode = false
+            onClose()
+        }
+        app.showWorkspace()
+    }
+
+    private func submitInput(_ text: String) {
+        let task = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !task.isEmpty, !Safety.screenLocked else { return }
+        submissionIssue = nil
+        if WorkspaceShortcut.reserves(task, acceptingNewRequest: acceptingNewRequest) {
+            guard !voice.busy else {
+                submissionIssue = "Finish voice input before opening this shortcut."
+                return
+            }
+            if task.hasPrefix("/"), WorkspaceShortcut.parse(task) == nil {
+                if let row = CommandChoice.matches(task, chats: []).first {
+                    switch row.action {
+                    case .fill(let value), .open(let value): agent.input = value
+                    }
+                }
+                return
+            }
+            guard agent.addressWorkspace?(task) == true else {
+                submissionIssue = "Couldn’t open that shortcut. Check your active chat and try again."
+                return
+            }
+            if let entry = fixable { fix.dismissed = entry.id }
+            agent.input = ""
+            agent.newTaskMode = false
+            backgroundApp = nil
+            backgroundAppsExpanded = false
+            onClose()
+            return
+        }
+        if canChooseBackgroundApp {
+            if let target = backgroundApp {
+                refreshOpenApps()
+                guard openApps.contains(where: { $0.id == target.id && $0.pid == target.pid }) else {
+                    submissionIssue = "The selected app closed or restarted. Choose a background app again."
+                    backgroundAppsExpanded = true
+                    return
+                }
+            }
+            let request = backgroundApp.map { BackgroundRouting.existingApplicationRequest(task, bundleID: $0.id) } ?? task
+            if agent.newTaskMode || backgroundApp != nil {
+                guard agent.submitNewRequest(request) else {
+                    submissionIssue = "Couldn’t start this request. Check Tasks & Recovery, then try again."
+                    return
+                }
+                backgroundApp = nil
+                backgroundAppsExpanded = false
+                onClose()
+            } else {
+                backgroundApp = nil
+                agent.submit(request)
+            }
+            return
+        }
+        if review.pending != nil { review.decide(false, note: text); agent.input = "" }
+        else if agent.question != nil { agent.answer(text) }
+        else if agent.isRunning { agent.addContext(text); onClose() }
+        else if let entry = fixable { submitFix(entry, text) }
     }
 
     private var placeholder: String {
-        if agent.newTaskMode { return "New task — starts when a slot is free…" }
+        if agent.newTaskMode { return "Ask Clinqy, @ an agent or / for shortcuts" }
         if review.pending != nil { return "Type a change, or click Submit" }
         if agent.question != nil { return "Your answer" }
         if agent.isRunning { return "Add to this task or change the plan…" }
-        if fixable != nil { return "What should I do differently? e.g. “no, click the other one”" }
-        return agent.dryRun ? "What should I show you? (dry run)" : "What should I do?"
+        if fixable != nil { return "What should I do differently?" }
+        return agent.dryRun ? "What should I show you? (dry run)" : "Ask Clinqy, @ an agent or / for shortcuts…"
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            if agent.newTaskMode || agent.isRunning {
-                HStack {
-                    Text(agent.newTaskMode ? "New task" : "Current task").font(.system(size: 11, weight: .medium)).foregroundStyle(DS.secondary)
-                    Spacer()
-                    Button(agent.newTaskMode ? "Current task" : "New task") { agent.newTaskMode.toggle() }
-                        .buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(DS.secondary)
-                }.padding(.horizontal, 18).padding(.top, 12)
-            }
             VStack(spacing: 0) {
+                if agent.newTaskMode || agent.isRunning {
+                    HStack {
+                        Label(agent.newTaskMode ? "New task" : "Current task", systemImage: agent.newTaskMode ? "plus.circle" : "circle.dotted")
+                            .font(.system(size: 12, weight: .medium)).foregroundStyle(DS.secondary)
+                        Spacer()
+                        Button(agent.newTaskMode ? (agent.question != nil || review.pending != nil ? "Review current task" : "Current task") : "New task") {
+                            agent.newTaskMode.toggle()
+                        }
+                        .buttonStyle(.plain).font(.system(size: 12, weight: .medium)).foregroundStyle(Brand.blue)
+                        .disabled(voice.busy)
+                    }.padding(.horizontal, 18).padding(.top, 12)
+                }
                 if let r = review.pending, !agent.newTaskMode {
                     ReviewCard(review: r, onSubmit: { review.decide(true) },
                                onEdit: { review.decide(false, note: agent.input); agent.input = "" })
@@ -379,14 +521,19 @@ struct CommandView: View {
                         .padding(.top, 16)
                         .transition(.opacity.combined(with: .move(edge: .top)))
                 }
-                if let entry = fixable {
+                if let entry = fixable, !showingShortcuts {
                     ContextChip(icon: "wrench.and.screwdriver", text: "Didn't finish: \(entry.request) — tell me what to do differently") { fix.dismissed = entry.id }
                         .padding(.horizontal, 18)
                         .padding(.top, 12)
                         .transition(.opacity)
                 }
                 if let q = agent.question, !agent.newTaskMode {
-                    QuestionCard(question: q) { agent.answer($0) }
+                    ScrollView {
+                        QuestionCard(question: q) { agent.answer($0) }
+                    }
+                        .scrollBounceBehavior(.basedOnSize)
+                        .frame(maxHeight: 180)
+                        .fixedSize(horizontal: false, vertical: true)
                         .padding(.horizontal, 18)
                         .padding(.top, 16)
                         .transition(.opacity.combined(with: .move(edge: .top)))
@@ -396,20 +543,20 @@ struct CommandView: View {
                         .padding(.horizontal, 18)
                         .padding(.top, 12)
                 }
-                if let selected = agent.selectedText, !agent.isRunning {
+                if let selected = agent.selectedText, !agent.isRunning, backgroundApp == nil {
                     SelectionChip(text: selected) { agent.selectedText = nil }
                         .padding(.horizontal, 18)
                         .padding(.top, 12)
                         .transition(.opacity)
                 }
-                if !agent.selectedFiles.isEmpty, !agent.isRunning {
+                if !agent.selectedFiles.isEmpty, !agent.isRunning, backgroundApp == nil {
                     ContextChip(icon: "doc.on.doc", text: agent.selectedFiles.count == 1 ? agent.selectedFiles[0].lastPathComponent
                                 : "\(agent.selectedFiles.count) files · " + agent.selectedFiles.map(\.lastPathComponent).joined(separator: ", ")) { agent.selectedFiles = [] }
                         .padding(.horizontal, 18)
                         .padding(.top, 12)
                         .transition(.opacity)
                 }
-                if let copied = agent.copied, agent.selectedText == nil, agent.selectedFiles.isEmpty, !agent.isRunning {
+                if let copied = agent.copied, agent.selectedText == nil, agent.selectedFiles.isEmpty, !agent.isRunning, backgroundApp == nil {
                     ContextChip(icon: "doc.on.clipboard", text: "Copied \(Clipboard.describeAge(copied.age)) · "
                                 + (copied.text.map { $0.replacingOccurrences(of: "\n", with: " ") }
                                    ?? copied.files.map(\.lastPathComponent).joined(separator: ", "))) { agent.copied = nil }
@@ -417,13 +564,20 @@ struct CommandView: View {
                         .padding(.top, 12)
                         .transition(.opacity)
                 }
-                if let circled = agent.annotation, !agent.isRunning {
+                if let circled = agent.annotation, !agent.isRunning, backgroundApp == nil {
                     ContextChip(icon: "lasso", text: "Circled area · \(Int(circled.rect.width))×\(Int(circled.rect.height))") { agent.annotation = nil }
                         .padding(.horizontal, 18)
                         .padding(.top, 12)
                         .transition(.opacity)
                 }
                 bar
+                if let issue = submissionIssue {
+                    Label(issue, systemImage: "exclamationmark.triangle.fill")
+                        .font(.callout).foregroundStyle(.orange)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 18).padding(.bottom, 10)
+                }
+                if canChooseBackgroundApp && !voice.isListening && !showingShortcuts { backgroundAppMenu }
                 if showBody {
                     Rectangle().fill(DS.hairline).frame(height: 1)
                     content
@@ -431,7 +585,7 @@ struct CommandView: View {
                         .padding(.vertical, 14)
                         .transition(.opacity.combined(with: .move(edge: .top)))
                 }
-                footer
+                footer.fixedSize(horizontal: false, vertical: true)
             }
             .background(
                 RoundedRectangle(cornerRadius: DS.corner, style: .continuous)
@@ -440,17 +594,50 @@ struct CommandView: View {
             .overlay(RoundedRectangle(cornerRadius: DS.corner, style: .continuous).strokeBorder(DS.hairline))
             .clipShape(RoundedRectangle(cornerRadius: DS.corner, style: .continuous))
             .padding(24)
-            .animation(.spring(response: 0.35, dampingFraction: 0.85), value: showBody)
-            .animation(.spring(response: 0.3, dampingFraction: 0.9), value: agent.steps.count)
+            .animation(reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.85), value: showBody)
+            .animation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.9), value: agent.steps.count)
             Spacer(minLength: 0)
         }
         .frame(width: CommandPanel.size.width, height: CommandPanel.size.height, alignment: .top)
         .environment(\.colorScheme, .dark)
-        .onAppear { focused = true }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in focused = true }
+        .onAppear { focused = true; refreshOpenApps() }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { event in
+            guard event.object is CommandPanel else { return }
+            focused = true
+            refreshOpenApps()
+        }
+        .onChange(of: agent.input) { submissionIssue = nil }
+        .onChange(of: agent.newTaskMode) {
+            skillsTab.on = false
+            historyTab.on = false
+            backgroundAppsExpanded = false
+            submissionIssue = nil
+            focused = true
+        }
+        .onChange(of: voice.isListening) {
+            if !voice.isListening && agent.inputPanelVisible { focused = true }
+        }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didLaunchApplicationNotification)) { _ in refreshOpenApps() }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification)) { _ in refreshOpenApps() }
+    }
+
+    private var showingShortcuts: Bool {
+        guard !voice.busy, !historyTab.on, !skillsTab.on, agent.input.first == "/" || agent.input.first == "@" else { return false }
+        return WorkspaceShortcut.reserves(agent.input, acceptingNewRequest: acceptingNewRequest)
+    }
+
+    private var showStarters: Bool {
+        canChooseBackgroundApp && !agent.isRunning && agent.question == nil && review.pending == nil &&
+        agent.input.isEmpty && !voice.busy && backgroundApp == nil && !backgroundAppsExpanded &&
+        (agent.newTaskMode || agent.selectedText != nil || !agent.selectedFiles.isEmpty)
     }
 
     private var showBody: Bool {
+        if !agent.newTaskMode && (review.pending != nil || agent.question != nil) {
+            return voice.isListening || voice.isTranscribing
+        }
+        if backgroundAppsExpanded && !showingShortcuts && !historyTab.on && !skillsTab.on && !voice.busy { return false }
+        if showingShortcuts || showStarters { return true }
         if agent.newTaskMode { return historyTab.on || skillsTab.on || voice.isListening || voice.isTranscribing || voice.error != nil }
         return historyTab.on || skillsTab.on || skills.isLearning || skills.lastError != nil || voice.isTranscribing || speech.statusText != nil || !agent.steps.isEmpty || !agent.answer.isEmpty || voice.isListening || voice.error != nil || agent.input.isEmpty
     }
@@ -468,13 +655,15 @@ struct CommandView: View {
                         .contentTransition(.opacity)
                 } else if let q = agent.question, q.sensitive, !agent.newTaskMode {
                     SecureField("", text: $agent.input, prompt: Text("Type it here (kept private)").foregroundStyle(DS.tertiary))
+                        .accessibilityLabel("Private answer")
                         .textFieldStyle(.plain)
                         .font(.system(size: 20, weight: .regular))
                         .foregroundStyle(DS.text)
                         .focused($focused)
-                        .onSubmit { agent.answer(agent.input) }
+                        .onSubmit(submitInput)
                 } else {
                     TextField("", text: $agent.input, prompt: Text(placeholder).foregroundStyle(DS.tertiary))
+                        .accessibilityLabel(placeholder)
                         .textFieldStyle(.plain)
                         .font(.system(size: 20, weight: .regular))
                         .foregroundStyle(DS.text)
@@ -485,30 +674,85 @@ struct CommandView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
 
             if agent.newTaskMode {
-                IconButton(symbol: voice.isListening ? "waveform" : "mic.fill", tint: DS.secondary, action: onMic)
-                IconButton(symbol: "arrow.up", tint: .white, action: submitInput)
+                micButton
+                sendButton
             } else if review.pending != nil {
                 IconButton(symbol: "stop.fill", tint: .white) { agent.cancel() }
             } else if agent.question != nil {
-                IconButton(symbol: voice.isListening ? "waveform" : "mic.fill",
-                           tint: voice.isListening ? DS.color(.listening) : DS.secondary, action: onMic)
-                    .symbolEffect(.variableColor.iterative, isActive: voice.isListening)
-                    .help("Answer by voice")
-                IconButton(symbol: "arrow.up", tint: .white) { agent.answer(agent.input) }
+                if agent.question?.sensitive != true { micButton }
+                sendButton
             } else if agent.isRunning {
                 IconButton(symbol: "stop.fill", tint: .white) { agent.cancel() }
             } else {
-                IconButton(symbol: voice.isListening ? "waveform" : "mic.fill",
-                           tint: voice.isListening ? DS.color(.listening) : DS.secondary, action: onMic)
-                    .symbolEffect(.variableColor.iterative, isActive: voice.isListening)
+                micButton
+                if !agent.input.isEmpty { sendButton }
             }
         }
         .padding(.horizontal, 18)
         .frame(height: 64)
     }
 
+    private var micButton: some View {
+        IconButton(symbol: voice.isListening ? "waveform" : "mic.fill",
+                   tint: voice.isListening ? DS.color(.listening) : DS.secondary, action: onMic)
+            .symbolEffect(.variableColor.iterative, isActive: voice.isListening && !reduceMotion)
+            .disabled(voice.isTranscribing || voice.draftOwner != nil)
+    }
+
+    private var sendButton: some View {
+        let disabled = voice.isListening || voice.isTranscribing || voice.starting ||
+            agent.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return IconButton(symbol: "arrow.up", tint: .white, action: submitInput)
+            .disabled(disabled)
+            .opacity(disabled ? 0.4 : 1)
+    }
+
+    private var backgroundAppMenu: some View {
+        DisclosureGroup(isExpanded: $backgroundAppsExpanded) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 5) {
+                    backgroundAppOption("Use task or settings", app: nil)
+                    ForEach(openApps) { app in
+                        let label = openApps.contains { $0.id != app.id && $0.name == app.name } ? "\(app.name) (\(app.id))" : app.name
+                        backgroundAppOption(label, app: app)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 120)
+        } label: {
+            Label("Background app: \(backgroundApp?.name ?? "Use task or settings")", systemImage: "macwindow.on.rectangle")
+                .font(.system(size: 11)).foregroundStyle(DS.secondary)
+                .help("Choose an open app for this typed task. Its window stays in place while you work elsewhere.")
+        }
+        .padding(.horizontal, 18)
+        .padding(.bottom, 8)
+    }
+
+    private func backgroundAppOption(_ label: String, app: BackgroundApp?) -> some View {
+        Button {
+            backgroundApp = app
+            backgroundAppsExpanded = false
+            submissionIssue = nil
+            focused = true
+        } label: {
+            HStack {
+                Image(systemName: backgroundApp?.id == app?.id ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(backgroundApp?.id == app?.id ? Brand.blue : DS.tertiary)
+                Text(label).lineLimit(1).truncationMode(.middle)
+                Spacer()
+            }
+                .padding(.vertical, 3)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(backgroundApp?.id == app?.id ? .isSelected : [])
+    }
+
     @ViewBuilder private var content: some View {
-        if skillsTab.on && agent.question == nil && !voice.isListening {
+        if showingShortcuts {
+            CommandShortcutsView(chats: .shared, keys: shortcutKeys, input: agent.input, choose: chooseShortcut)
+        } else if skillsTab.on && agent.question == nil && !voice.isListening {
             SkillsView(onRun: { skill in
                 skillsTab.on = false
                 agent.submit("Use the skill “\(skill.name)”.")
@@ -532,8 +776,16 @@ struct CommandView: View {
                     agent.onResult()
                 })
         } else {
-            mainContent
+            ViewThatFits(in: .vertical) {
+                commandDetails.fixedSize(horizontal: false, vertical: true)
+                ScrollView { commandDetails }.scrollBounceBehavior(.basedOnSize)
+            }.frame(maxHeight: 250, alignment: .top)
         }
+    }
+
+    private var commandDetails: some View {
+        VStack(alignment: .leading, spacing: 8) { mainContent }
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     @ViewBuilder private var mainContent: some View {
@@ -552,25 +804,39 @@ struct CommandView: View {
         if voice.isTranscribing {
             Label("Transcribing…", systemImage: "waveform").font(.system(size: 13)).foregroundStyle(DS.secondary)
                 .symbolEffect(.variableColor.iterative)
-        } else if let error = voice.error {
-            Label(error, systemImage: "mic.slash").font(.system(size: 13)).foregroundStyle(DS.secondary)
+        } else if let error = voice.error, agent.input.isEmpty && !agent.isRunning {
+            Label(error, systemImage: "mic.slash").font(.system(size: 13)).foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
         } else if voice.isListening {
             Waveform(level: voice.level).frame(height: 26)
-        } else if agent.steps.isEmpty && agent.answer.isEmpty {
-            VStack(alignment: .leading, spacing: 6) {
-                ForEach(suggestions, id: \.1) { icon, text in
-                    SuggestionRow(icon: icon, text: text) { agent.submit(text) }
-                }
+        } else if showStarters || (agent.steps.isEmpty && agent.answer.isEmpty) {
+            if canChooseBackgroundApp && backgroundApp == nil && !backgroundAppsExpanded {
+                CommandStarters(selection: agent.selectedText, files: agent.selectedFiles, open: { text in
+                    guard canChooseBackgroundApp, backgroundApp == nil, !voice.busy, !Safety.screenLocked else { return }
+                    submitInput(text)
+                }, reviewFiles: reviewFiles, quickEdit: { text in
+                    (NSApp.delegate as? AppDelegate)?.openQuickEdit(text)
+                })
+            } else if let app = backgroundApp {
+                Label("Type a task for " + app.name + ". Its window stays in place.", systemImage: "macwindow")
+                    .font(.callout).foregroundStyle(DS.secondary)
             }
         } else {
             VStack(alignment: .leading, spacing: 9) {
                 if !agent.answer.isEmpty {
-                    Text(agent.answer)
+                    if agent.phase == .failed {
+                        Label("Task incomplete", systemImage: "exclamationmark.triangle")
+                            .font(.callout.weight(.semibold)).foregroundStyle(.orange)
+                    }
+                    HStack(alignment: .firstTextBaseline) {
+                        SpeakReplyButton(source: "answer", text: agent.answer).foregroundStyle(DS.secondary)
+                        Text(agent.answer)
                         .font(.system(size: 15, weight: .medium))
                         .foregroundStyle(DS.text)
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(.bottom, 2)
+                    }
                 }
                 let visible = agent.steps.suffix(7)
                 if let last = undo.last, !visible.contains(where: { $0.id == last.id }),
@@ -590,53 +856,73 @@ struct CommandView: View {
     }
 
     private var footer: some View {
-        HStack(spacing: 14) {
-            Hint(keys: "⌃⌥", text: "open")
-            Hint(keys: "hold ⌃⌥", text: "talk")
+        HStack(spacing: 11) {
+            if canChooseBackgroundApp {
+                Button {
+                    if agent.addressWorkspace?("/chats") == true { onClose() }
+                } label: { Label("Chats", systemImage: "bubble.left.and.bubble.right").font(.system(size: 11)) }
+                .foregroundStyle(DS.secondary).buttonStyle(.plain)
+                .help("Open chats and agents")
+                Button {
+                    skillsTab.on = false
+                    historyTab.on = false
+                    if agent.input.isEmpty { agent.input = "/" }
+                    focused = true
+                } label: { Text("/ Shortcuts").font(.system(size: 11)) }
+                .foregroundStyle(DS.tertiary).buttonStyle(.plain).disabled(!agent.input.isEmpty || backgroundApp != nil || voice.busy)
+            } else {
+                Hint(keys: CommandPresentation.summon(Config.value("HOTKEY")), text: "open")
+            }
             Spacer()
-            Button { agent.dryRun.toggle() } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: agent.dryRun ? "eye.fill" : "eye").font(.system(size: 11))
-                    Text("Dry run").font(.system(size: 11))
+            if !agent.isRunning && review.pending == nil && agent.question == nil {
+                Button { agent.dryRun.toggle() } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: agent.dryRun ? "eye.fill" : "eye").font(.system(size: 11))
+                        Text("Dry run").font(.system(size: 11))
+                    }
+                    .foregroundStyle(agent.dryRun ? Color(nsColor: Palette.accent) : DS.tertiary)
                 }
-                .foregroundStyle(agent.dryRun ? Color(nsColor: Palette.accent) : DS.tertiary)
-            }
-            .buttonStyle(.plain)
-            .help("Dry run: Clinqy points at everything it would click and type, without doing it")
-            Button(action: onCircle) {
-                HStack(spacing: 4) {
-                    Image(systemName: "lasso").font(.system(size: 11))
-                    Text("Circle").font(.system(size: 11))
+                .buttonStyle(.plain)
+                .accessibilityValue(agent.dryRun ? "On" : "Off")
+                .help("Dry run: Clinqy points at everything it would click and type, without doing it")
+                Button(action: onCircle) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "lasso").font(.system(size: 11))
+                        Text("Circle").font(.system(size: 11))
+                    }
+                    .foregroundStyle(DS.tertiary)
                 }
-                .foregroundStyle(DS.tertiary)
-            }
-            .buttonStyle(.plain)
-            .help("Circle something on screen to point Clinqy at it")
-            Button(action: onWatch) {
-                HStack(spacing: 4) {
-                    Circle().fill(Color.red.opacity(0.85)).frame(width: 7, height: 7)
-                    Text("Watch & learn").font(.system(size: 11))
+                .buttonStyle(.plain)
+                .help("Circle something on screen to point Clinqy at it")
+                Button(action: onWatch) {
+                    HStack(spacing: 4) {
+                        Circle().fill(Color.red.opacity(0.85)).frame(width: 7, height: 7)
+                        Text("Watch & learn").font(.system(size: 11))
+                    }
+                    .foregroundStyle(DS.tertiary)
                 }
-                .foregroundStyle(DS.tertiary)
-            }
-            .buttonStyle(.plain)
-            .help("Show Clinqy how to do something: it watches, then learns it as a skill")
-            Button { withAnimation(.easeOut(duration: 0.15)) { skillsTab.on.toggle(); historyTab.on = false } } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "graduationcap").font(.system(size: 11))
-                    Text(skillsTab.on ? "Back" : "Skills").font(.system(size: 11))
+                .buttonStyle(.plain)
+                .help("Show Clinqy how to do something: it watches, then learns it as a skill")
+                Button { withAnimation(.easeOut(duration: 0.15)) { skillsTab.on.toggle(); historyTab.on = false } } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "graduationcap").font(.system(size: 11))
+                        Text(skillsTab.on ? "Back" : "Skills").font(.system(size: 11))
+                    }
+                    .foregroundStyle(skillsTab.on ? DS.text : DS.tertiary)
                 }
-                .foregroundStyle(skillsTab.on ? DS.text : DS.tertiary)
-            }
-            .buttonStyle(.plain)
-            Button { withAnimation(.easeOut(duration: 0.15)) { historyTab.on.toggle(); skillsTab.on = false } } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "clock.arrow.circlepath").font(.system(size: 11))
-                    Text(historyTab.on ? "Back" : "History").font(.system(size: 11))
+                .buttonStyle(.plain)
+                Button { withAnimation(.easeOut(duration: 0.15)) { historyTab.on.toggle(); skillsTab.on = false } } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "clock.arrow.circlepath").font(.system(size: 11))
+                        Text(historyTab.on ? "Back" : "History").font(.system(size: 11))
+                    }
+                    .foregroundStyle(historyTab.on ? DS.text : DS.tertiary)
                 }
-                .foregroundStyle(historyTab.on ? DS.text : DS.tertiary)
+                .buttonStyle(.plain)
+            } else {
+                Text(agent.newTaskMode ? "Current task still active" : "Type to steer or answer")
+                    .font(.system(size: 11)).foregroundStyle(DS.secondary)
             }
-            .buttonStyle(.plain)
             Hint(keys: "esc", text: "close")
         }
         .padding(.horizontal, 18)
@@ -663,7 +949,7 @@ private struct QuestionCard: View {
             }
             if !question.options.isEmpty {
                 FlowRow(spacing: 6) {
-                    ForEach(question.options, id: \.self) { option in
+                    ForEach(Array(question.options.enumerated()), id: \.offset) { _, option in
                         ChoiceButton(text: option) { onChoose(option) }
                     }
                 }
@@ -679,7 +965,7 @@ private struct ReviewCard: View {
     let onSubmit: () -> Void
     let onEdit: () -> Void
 
-    private var emptyCount: Int { review.items.filter { $0.value.trimmingCharacters(in: .whitespaces).isEmpty }.count }
+    private var emptyCount: Int { review.items.filter { $0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.count }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -696,7 +982,7 @@ private struct ReviewCard: View {
                     .font(.system(size: 11)).foregroundStyle(emptyCount > 0 ? DS.color(.failure) : DS.tertiary)
             }
             ScrollView {
-                VStack(alignment: .leading, spacing: 5) {
+                LazyVStack(alignment: .leading, spacing: 5) {
                     ForEach(Array(review.items.enumerated()), id: \.offset) { _, item in
                         ReviewRow(label: item.label, value: item.value.trimmingCharacters(in: .whitespacesAndNewlines))
                     }
@@ -724,12 +1010,12 @@ private struct ReviewRow: View {
             Text(label)
                 .font(.system(size: 12))
                 .foregroundStyle(DS.secondary)
-                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
                 .frame(width: 190, alignment: .leading)
             Text(value.isEmpty ? "(empty)" : value)
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(value.isEmpty ? DS.color(.failure) : DS.text)
-                .lineLimit(3)
+                .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -764,7 +1050,7 @@ private struct FlowRow: Layout {
         let width = proposal.width ?? 600
         var x: CGFloat = 0, y: CGFloat = 0, line: CGFloat = 0
         for v in subviews {
-            let size = v.sizeThatFits(.unspecified)
+            let size = v.sizeThatFits(ProposedViewSize(width: width, height: nil))
             if x + size.width > width, x > 0 { x = 0; y += line + spacing; line = 0 }
             x += size.width + spacing
             line = max(line, size.height)
@@ -775,9 +1061,10 @@ private struct FlowRow: Layout {
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
         var x = bounds.minX, y = bounds.minY, line: CGFloat = 0
         for v in subviews {
-            let size = v.sizeThatFits(.unspecified)
+            let available = ProposedViewSize(width: bounds.width, height: nil)
+            let size = v.sizeThatFits(available)
             if x + size.width > bounds.maxX, x > bounds.minX { x = bounds.minX; y += line + spacing; line = 0 }
-            v.place(at: CGPoint(x: x, y: y), proposal: .unspecified)
+            v.place(at: CGPoint(x: x, y: y), proposal: available)
             x += size.width + spacing
             line = max(line, size.height)
         }
@@ -795,7 +1082,7 @@ private struct ContextChip: View {
             Image(systemName: icon).font(.system(size: 11, weight: .semibold)).foregroundStyle(Color(nsColor: Palette.accent))
             Text(text).font(.system(size: 12)).foregroundStyle(DS.secondary).lineLimit(1).truncationMode(.tail)
             Button(action: onRemove) { Image(systemName: "xmark").font(.system(size: 9, weight: .bold)).foregroundStyle(DS.tertiary) }
-                .buttonStyle(.plain)
+                .buttonStyle(.plain).accessibilityLabel("Remove context")
         }
         .padding(.horizontal, 10).padding(.vertical, 6)
         .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.white.opacity(0.07)))
@@ -820,7 +1107,7 @@ private struct SelectionChip: View {
             Button(action: onRemove) {
                 Image(systemName: "xmark").font(.system(size: 9, weight: .bold)).foregroundStyle(DS.tertiary)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.plain).accessibilityLabel("Remove selected text")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
@@ -835,6 +1122,15 @@ private struct IconButton: View {
     let action: () -> Void
     @StateObject private var hover = Hover()
 
+    private var label: String {
+        switch symbol {
+        case "stop.fill": return "Stop current task"
+        case "waveform": return "Finish voice input"
+        case "mic.fill": return "Start voice input"
+        default: return "Submit input"
+        }
+    }
+
     var body: some View {
         Button(action: action) {
             Image(systemName: symbol)
@@ -844,31 +1140,8 @@ private struct IconButton: View {
                 .background(Circle().fill(Color.white.opacity(hover.on ? 0.12 : 0.06)))
         }
         .buttonStyle(.plain)
-        .onHover { hover.on = $0 }
-        .animation(.easeOut(duration: 0.12), value: hover.on)
-    }
-}
-
-private struct SuggestionRow: View {
-    let icon: String
-    let text: String
-    let action: () -> Void
-    @StateObject private var hover = Hover()
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 12) {
-                Image(systemName: icon).font(.system(size: 12)).foregroundStyle(DS.tertiary).frame(width: 18)
-                Text(text).font(.system(size: 14)).foregroundStyle(hover.on ? DS.text : DS.secondary)
-                Spacer()
-                Image(systemName: "return").font(.system(size: 11)).foregroundStyle(DS.tertiary).opacity(hover.on ? 1 : 0)
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.white.opacity(hover.on ? 0.07 : 0)))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
+        .help(label)
+        .accessibilityLabel(label)
         .onHover { hover.on = $0 }
         .animation(.easeOut(duration: 0.12), value: hover.on)
     }
@@ -895,8 +1168,10 @@ private struct StepRow: View {
             .frame(width: 14)
             Text(step.text)
                 .font(.system(size: 13))
-                .foregroundStyle(step.state == .running ? DS.text : DS.secondary)
-                .lineLimit(1)
+                .foregroundStyle(step.state == .failed ? Color.orange : step.state == .running ? DS.text : DS.secondary)
+                .lineLimit(step.state == .failed ? nil : 2)
+                .fixedSize(horizontal: false, vertical: true)
+                .help(step.text)
             if let onUndo, let undoLabel {
                 Spacer(minLength: 6)
                 Button(action: onUndo) {
@@ -962,14 +1237,23 @@ struct IslandView: View {
     @ObservedObject var agent: Agent
     @ObservedObject var voice: Voice
     @ObservedObject private var review = ReviewCenter.shared
+    private var shortcut: String { CommandPresentation.summon(Config.value("HOTKEY")) }
 
     private var text: String {
         if voice.isListening { return voice.transcript.isEmpty ? (voice.isFollowUp ? "Anything else? I'm listening…" : "Listening…") : voice.transcript }
-        if Recorder.shared.isRecording { return "Watching you… do the task, then ⌃⌥ or ⏹ to stop" }
+        if Recorder.shared.isRecording { return "Recording actions · Press \(shortcut) or ⏹ to stop" }
         if voice.isTranscribing { return "Transcribing…" }
-        if let q = agent.question { return "Needs your input: \(q.text)" }
+        if let q = agent.question { return q.sensitive || q.localOnly ? "Private answer needed in Clinqy" : "Needs your input · \(q.text)" }
         if let r = review.pending { return "Check before I submit: \(r.title)" }
-        return agent.narration.isEmpty ? "Thinking…" : agent.narration
+        if !agent.narration.isEmpty { return agent.narration }
+        switch agent.phase {
+        case .done: return "Task finished"
+        case .failed: return "Task stopped · Check Tasks & Recovery"
+        case .acting: return "Working…"
+        case .waiting: return "Waiting for your input…"
+        case .idle: return "Ready"
+        default: return "Thinking…"
+        }
     }
 
     var body: some View {
@@ -983,7 +1267,8 @@ struct IslandView: View {
                 .contentTransition(.opacity)
                 .animation(.easeOut(duration: 0.2), value: text)
             if agent.isRunning {
-                Text(agent.runDry ? "dry run · ⏹ to stop" : "⌃⌥ to add · ⏹ to stop").font(.system(size: 11)).foregroundStyle(DS.tertiary)
+                Text(agent.runDry ? "Dry run · ⏹ to stop" : "\(shortcut) to add · ⏹ to stop")
+                    .font(.system(size: 11)).foregroundStyle(DS.tertiary).fixedSize()
             }
         }
         .padding(.horizontal, 14)
@@ -1001,6 +1286,7 @@ struct IslandView: View {
 /// Clickable (links, copy, close) but never takes focus from the app being used.
 final class ResultPanel: NSPanel {
     static let size = NSSize(width: 420, height: 620)
+    private var presentation = UUID()
 
     init(agent: Agent) {
         super.init(contentRect: NSRect(origin: .zero, size: Self.size),
@@ -1012,30 +1298,38 @@ final class ResultPanel: NSPanel {
         hasShadow = false
         appearance = NSAppearance(named: .darkAqua)
         sharingType = .none
-        contentView = NSHostingView(rootView: ResultView(agent: agent, onClose: { [weak self] in self?.hide() }))
+        let host = NSHostingView(rootView: ResultView(agent: agent, onClose: { [weak self] in self?.hide() }))
+        host.sizingOptions = []
+        contentView = host
     }
 
     override var canBecomeKey: Bool { false }
 
     func show() {
+        presentation = UUID()
         if let screen = NSScreen.main {
             let f = screen.visibleFrame
+            setContentSize(NSSize(width: min(Self.size.width, f.width - 24), height: min(Self.size.height, f.height - 24)))
             setFrameOrigin(NSPoint(x: f.maxX - frame.width - 12, y: f.maxY - frame.height - 12))
         }
         if !isVisible { alphaValue = 0; orderFrontRegardless() }
-        NSAnimationContext.runAnimationGroup { $0.duration = 0.2; animator().alphaValue = 1 }
+        NSAnimationContext.runAnimationGroup { $0.duration = DS.duration(0.2); animator().alphaValue = 1 }
     }
 
     func hide() {
-        NSAnimationContext.runAnimationGroup({ $0.duration = 0.2; animator().alphaValue = 0 },
-                                             completionHandler: { [weak self] in self?.orderOut(nil) })
+        let retiring = presentation
+        NSAnimationContext.runAnimationGroup({ $0.duration = DS.duration(0.2); animator().alphaValue = 0 }) { [weak self] in
+            guard let self, self.presentation == retiring else { return }
+            self.orderOut(nil)
+        }
     }
 }
 
 struct ResultView: View {
     @ObservedObject var agent: Agent
     let onClose: () -> Void
-    @StateObject private var copiedFlag = Hover()
+    @State private var copyStatus: String?
+    @State private var resetCopy: Task<Void, Never>?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1044,42 +1338,40 @@ struct ResultView: View {
                     HStack(spacing: 8) {
                         Image(systemName: "sparkles").font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(Color(nsColor: Palette.accent))
-                        Text(card.title).font(.system(size: 14, weight: .semibold)).foregroundStyle(DS.text).lineLimit(2)
+                        Text(card.title).font(.system(size: 14, weight: .semibold)).foregroundStyle(DS.text)
+                            .lineLimit(2).help(card.title).accessibilityAddTraits(.isHeader)
                         Spacer(minLength: 8)
+                        SpeakReplyButton(source: "result", text: card.plain).foregroundStyle(DS.secondary)
                         Button {
                             NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(card.plain, forType: .string)
-                            copiedFlag.on = true
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { copiedFlag.on = false }
+                            copyStatus = NSPasteboard.general.setString(card.plain, forType: .string) ? "Copied" : "Copy failed"
+                            resetCopy?.cancel()
+                            resetCopy = Task {
+                                try? await Task.sleep(for: .seconds(2))
+                                if !Task.isCancelled { copyStatus = nil }
+                            }
                         } label: {
-                            Image(systemName: copiedFlag.on ? "checkmark" : "doc.on.doc").font(.system(size: 11, weight: .semibold))
+                            if let copyStatus {
+                                Text(copyStatus).font(.caption.weight(.medium)).fixedSize()
+                            } else {
+                                Image(systemName: "doc.on.doc").font(.system(size: 12, weight: .semibold)).frame(width: 24, height: 24)
+                            }
                         }
-                        .buttonStyle(.plain).foregroundStyle(DS.secondary).help("Copy")
+                        .buttonStyle(.plain).foregroundStyle(DS.secondary).help("Copy result")
+                        .accessibilityLabel(copyStatus ?? "Copy result")
                         Button(action: onClose) {
-                            Image(systemName: "xmark").font(.system(size: 11, weight: .bold))
+                            Image(systemName: "xmark").font(.system(size: 11, weight: .bold)).frame(width: 24, height: 24)
                         }
-                        .buttonStyle(.plain).foregroundStyle(DS.secondary).help("Close")
+                        .buttonStyle(.plain).foregroundStyle(DS.secondary).help("Close").accessibilityLabel("Close result")
                     }
                     .padding(.horizontal, 16).padding(.vertical, 13)
                     Rectangle().fill(DS.hairline).frame(height: 1)
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 8) {
-                            if let text = card.text, !text.isEmpty {
-                                Text(Self.markdown(text))
-                                    .font(.system(size: 13))
-                                    .foregroundStyle(DS.text)
-                                    .textSelection(.enabled)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                    .padding(.bottom, card.items.isEmpty ? 0 : 4)
-                            }
-                            ForEach(card.items) { item in ResultItemRow(item: item) }
-                        }
-                        .padding(14)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    ViewThatFits(in: .vertical) {
+                        resultContent(card).fixedSize(horizontal: false, vertical: true)
+                        ScrollView { resultContent(card) }
+                            .scrollBounceBehavior(.basedOnSize)
                     }
-                    .frame(maxHeight: 540)
                 }
-                .fixedSize(horizontal: false, vertical: true)
                 .background(
                     RoundedRectangle(cornerRadius: 18, style: .continuous).fill(.ultraThinMaterial)
                         .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(Color.black.opacity(0.6)))
@@ -1090,13 +1382,23 @@ struct ResultView: View {
             }
             Spacer(minLength: 0)
         }
-        .frame(width: ResultPanel.size.width, height: ResultPanel.size.height, alignment: .top)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .environment(\.colorScheme, .dark)
+        .onChange(of: agent.result) { resetCopy?.cancel(); copyStatus = nil }
     }
 
-    static func markdown(_ text: String) -> AttributedString {
-        (try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
-            ?? AttributedString(text)
+    private func resultContent(_ card: ResultCard) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let text = card.text, !text.isEmpty {
+                WorkspaceReplyView(text, size: 13)
+                    .foregroundStyle(DS.text)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.bottom, card.items.isEmpty ? 0 : 4)
+            }
+            ForEach(card.items) { item in ResultItemRow(item: item) }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -1105,10 +1407,28 @@ private struct ResultItemRow: View {
     @StateObject private var hover = Hover()
 
     var body: some View {
+        let destination = CommandPresentation.webLink(item.link)
+        Group {
+            if let destination {
+                Link(destination: destination) { row(destination) }
+                    .buttonStyle(.plain)
+                    .help(destination.absoluteString)
+                    .accessibilityHint("Open \(destination.host ?? "website") in your browser")
+            } else {
+                row(nil).textSelection(.enabled)
+            }
+        }
+        .onHover { hover.on = $0 && destination != nil }
+    }
+
+    private func row(_ destination: URL?) -> some View {
         HStack(alignment: .top, spacing: 10) {
             VStack(alignment: .leading, spacing: 3) {
                 Text(item.title).font(.system(size: 13, weight: .semibold)).foregroundStyle(DS.text)
                 if let sub = item.subtitle { Text(sub).font(.system(size: 12)).foregroundStyle(DS.secondary) }
+                if let host = destination?.host {
+                    Text(host).font(.caption).foregroundStyle(Brand.blue).lineLimit(1).truncationMode(.middle)
+                }
             }
             Spacer(minLength: 8)
             if let detail = item.detail {
@@ -1116,16 +1436,13 @@ private struct ResultItemRow: View {
                     .foregroundStyle(Color(nsColor: Palette.accent))
                     .multilineTextAlignment(.trailing)
             }
-            if item.link != nil {
+            if destination != nil {
                 Image(systemName: "arrow.up.right").font(.system(size: 10, weight: .bold)).foregroundStyle(DS.tertiary)
             }
         }
         .padding(.horizontal, 12).padding(.vertical, 10)
         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.white.opacity(hover.on ? 0.09 : 0.05)))
         .contentShape(Rectangle())
-        .onHover { hover.on = $0 }
-        .onTapGesture { if let link = item.link, let url = URL(string: link) { NSWorkspace.shared.open(url) } }
-        .textSelection(.enabled)
     }
 }
 

@@ -6,7 +6,7 @@ enum Config {
     static func value(_ key: String) -> String? { key == "TELEGRAM_BOT_TOKEN" ? "test-token" : key == "TELEGRAM_CHAT_ID" ? "42" : overrides[key] }
     static func write(_ values: [String: String]) throws {}
 }
-enum Secrets { static func mask(_ text: String) -> String { text } }
+enum Secrets { static func mask(_ text: String) -> String { text.replacingOccurrences(of: "PRIVATE-TEST", with: "[private]") } }
 struct ResultCard: Equatable {
     struct Item: Equatable { var title: String; var subtitle: String?; var detail: String? = nil; var link: String? }
     var title = "Result"
@@ -18,7 +18,7 @@ enum Background { static func choice(_ text: inout String) -> Bool? { ExecutionM
 struct Workflow { var name: String }
 @MainActor final class Workflows { static let shared = Workflows(); var all: [Workflow] = [] }
 @MainActor final class Agent {
-    struct Question { var text: String; var sensitive = false }
+    struct Question { var text: String; var sensitive = false; var localOnly = false }
     struct Step { enum State { case running, ok, failed, info }; var text: String; var state: State = .ok }
     var store: TaskStore!
     var taskRecordID: UUID?
@@ -130,7 +130,7 @@ final class TelegramAPI: URLProtocol {
         } else if request.url!.path.contains("/file/") {
             payload = Data("file".utf8); if method == "broken.jpg" { status = 500 }
         } else if method == "sendPhoto", Self.lock.withLock({ Self.failPhotos }) { payload = Data("{\"ok\":false}".utf8) }
-        else { payload = try! JSONSerialization.data(withJSONObject: ["ok": true, "result": ["message_id": body["message_id"] as? Int ?? id]]) }
+        else { payload = try! JSONSerialization.data(withJSONObject: ["ok": true, "result": ["message_id": body["message_id"] as? Int ?? id, "chat": ["id": 42]] as [String: Any]]) }
         client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: payload); client?.urlProtocolDidFinishLoading(self)
     }
@@ -153,12 +153,24 @@ final class TelegramAPI: URLProtocol {
         } }
     }
     static func toasts() -> [String] { bodies("answerCallbackQuery").compactMap { $0["text"] as? String } }
+    private static func buttons(_ body: [String: Any]) -> [[String: String]] {
+        let markup = body["reply_markup"] as? [String: Any]
+        let rows = markup?["inline_keyboard"] as? [[[String: String]]] ?? []
+        return rows.flatMap { $0 }
+    }
     /// Newest button whose label is `title` or ends with it ("⏸ Pause", "2. No").
     static func option(_ title: String) -> String? {
-        lock.withLock { requests.map(\.1) }.reversed().compactMap { body -> String? in
-            guard let markup = body["reply_markup"] as? [String: Any], let rows = markup["inline_keyboard"] as? [[[String: String]]] else { return nil }
-            return rows.flatMap { $0 }.first { $0["text"] == title || $0["text"]?.hasSuffix(" " + title) == true }?["callback_data"]
+        lock.withLock { requests.map(\.1) }.reversed().compactMap { body in
+            buttons(body).first { $0["text"] == title || $0["text"]?.hasSuffix(" " + title) == true }?["callback_data"]
         }.first
+    }
+    static func control(_ shortID: String, _ action: CardAction) -> String? {
+        lock.withLock { requests.map(\.1) }.reversed().lazy.flatMap(buttons).compactMap { $0["callback_data"] }
+            .first { $0.hasPrefix("c:" + shortID + ".") && $0.hasSuffix(":" + action.rawValue) }
+    }
+    static func buttonMessage(_ data: String) -> Int? {
+        lock.withLock { requests.map(\.1) }.reversed()
+            .first { body in buttons(body).contains { $0["callback_data"] == data } }?["_responseMessageID"] as? Int
     }
 }
 @main struct TelegramTests {
@@ -168,18 +180,23 @@ final class TelegramAPI: URLProtocol {
         defer { try? FileManager.default.removeItem(at: root) }
         let config = URLSessionConfiguration.ephemeral; config.protocolClasses = [TelegramAPI.self]
         let session = URLSession(configuration: config); defer { session.invalidateAndCancel() }
-        func bridge(captureTimeout: Double = 8) -> (Telegram, Agent, TaskStore) {
-            let store = TaskStore(file: root.appendingPathComponent(UUID().uuidString + ".json"))
+        func bridge(captureTimeout: Double = 8, storeFile: URL? = nil) -> (Telegram, Agent, TaskStore) {
+            let store = TaskStore(file: storeFile ?? root.appendingPathComponent(UUID().uuidString + ".json"))
             let bot = Telegram(session: session, downloadDirectory: root, store: store, cardInterval: 0.05, tickInterval: 3600, captureTimeout: captureTimeout)
+            bot.fileDesk = RemoteFileDesk(file: root.appendingPathComponent(UUID().uuidString + ".sqlite"))
             let worker = Agent(); worker.store = store; bot.agent = worker
             worker.onFinish = { [weak bot, weak worker] text, ok in if let worker { bot?.finished(answer: text, ok: ok, result: nil, from: worker) } }
             return (bot, worker, store)
         }
         func message(_ text: String = "", extra: [String: Any] = [:], chat: Int = 42) -> [String: Any] {
-            ["chat": ["id": chat, "type": "private"], "text": text].merging(extra) { _, new in new }
+            ["chat": ["id": chat, "type": "private"], "from": ["id": chat, "is_bot": false] as [String: Any], "text": text].merging(extra) { _, new in new }
         }
         func doc(_ id: String, name: String = "report.pdf", size: Int = 4) -> [String: Any] { ["document": ["file_id": id, "file_name": name, "file_size": size]] }
-        func tap(_ bot: Telegram, _ data: String, chat: Int = 42) { bot.handleTap(["id": UUID().uuidString, "message": message(extra: ["message_id": 1], chat: chat), "data": data]) }
+        func tap(_ bot: Telegram, _ data: String, chat: Int = 42, messageID: Int? = nil) {
+            bot.handleTap(["id": UUID().uuidString, "from": ["id": chat, "is_bot": false] as [String: Any],
+                           "message": message(extra: ["message_id": messageID ?? TelegramAPI.buttonMessage(data) ?? 1], chat: chat),
+                           "data": data])
+        }
         func wait(_ check: () -> Bool) async throws {
             let deadline = ContinuousClock.now + .seconds(20)
             while ContinuousClock.now < deadline { if check() { return }; try await Task.sleep(for: .milliseconds(10)) }
@@ -189,11 +206,88 @@ final class TelegramAPI: URLProtocol {
         func settle() async throws { try await Task.sleep(for: .milliseconds(250)) }
         func check(_ test: @autoclosure () -> Bool, _ label: String) { precondition(test(), label); print("PASS \(label)") }
 
+        do {
+            let (bot, worker, store) = bridge()
+            var captures = [String]()
+            bot.captureNote = { text, _ in captures.append(text); return true }
+            bot.handle(message("/note New idea", extra: ["message_id": 80]))
+            bot.handle(message("/note New idea", extra: ["message_id": 80]))
+            bot.handle(message("/note Forward", extra: ["message_id": 81, "forward_origin": ["type": "user"]]))
+            bot.handle(message("/note", extra: ["message_id": 82]))
+            bot.handle(message("/note From elsewhere", extra: ["message_id": 83], chat: 77))
+            check(captures == ["New idea"] && store.records.isEmpty && !worker.isRunning, "capture owned notes exactly once without starting a task")
+            bot.handle(message("/typo do not run", extra: ["message_id": 85]))
+            bot.handle(message("/pair invalid", extra: ["message_id": 86]))
+            bot.handle(message("/note@mybot Another idea", extra: ["message_id": 87]))
+            try await settle()
+            check(captures.last == "Another idea" && store.records.isEmpty && !worker.isRunning, "qualified note, unknown command and stale pairing cannot trigger a task")
+            bot.setAccess(.files)
+            bot.handle(message("/note Not allowed", extra: ["message_id": 84, "date": Int(Date().timeIntervalSince1970) + 5]))
+            check(captures == ["New idea", "Another idea"], "Files only blocks phone notes")
+            bot.setAccess(.paused)
+        }
+
+        do {
+            let (bot, _, store) = bridge()
+            let code = bot.pairLink().code
+            bot.handle(message("/pair " + code, extra: ["forward_origin": ["type": "user"]]))
+            bot.handle(message("/pair " + code, extra: ["from": ["id": 43, "is_bot": false] as [String: Any]]))
+            check(bot.pairingUntil != nil, "foreign and forwarded pairing attempts ignored")
+            for _ in 0..<5 { bot.handle(message("/pair " + (code == "000000" ? "000001" : "000000"))) }
+            check(bot.pairingUntil == nil && bot.setupIssue != nil, "close pairing after five invalid codes")
+            bot.handle(message("/start " + code))
+            check(store.records.isEmpty, "expired codes cannot start tasks")
+            _ = bot.pairLink()
+            bot.cancelPairing()
+            check(bot.pairingUntil == nil, "Mac can revoke a pairing code")
+        }
+
+        do {
+            let (bot, worker, store) = bridge()
+            var requests: [TelegramTextRequest] = []
+            bot.answerText = { request, files in
+                requests.append(request)
+                if request.prompt == "slow" { try await Task.sleep(for: .seconds(10)) }
+                return "Answer to " + request.prompt
+            }
+            bot.handle(message("/ask send this report"))
+            try await wait { TelegramAPI.texts().contains { $0.contains("Ask · text only") } }
+            bot.handle(message("/draft@mybot reply to Pat"))
+            try await wait { TelegramAPI.texts().contains { $0.contains("Draft · text only") } }
+            let reference: [String: Any] = ["from": ["is_bot": true], "text": "Draft · text only\n\nSample draft"]
+            bot.handle(message("send it now", extra: ["reply_to_message": reference]))
+            try await wait { TelegramAPI.texts().contains { $0.contains("Answer to send it now") } }
+            bot.handle(message("How would I share this document?"))
+            try await wait { TelegramAPI.texts().contains { $0.contains("Guide · text only") } }
+            check(requests.map(\.mode) == [.ask, .draft, .draft, .guide] && requests[2].reference?.contains("Sample draft") == true, "phone reply mode and quoted follow-up")
+            check(worker.submitted.isEmpty && store.records.isEmpty, "asking and drafting never start desktop tasks")
+            bot.handle(message("/guide slow"))
+            try await wait { requests.count == 5 }
+            bot.handle(message("/stop reply"))
+            try await wait { TelegramAPI.texts().contains("Stopped writing.") }
+            check(!TelegramAPI.texts().contains { $0.contains("Answer to slow") }, "cancel a text reply without task control")
+        }
         // The user's exact failure: trailing normal mode must override every global background setting.
         for text in ["Apply to this Luma use normal mode clinqy", "normal mode: open Cursor", "use normal mode open Calculator", "foreground: open Arc", "use foreground: open the browser", "use the browser in foreground mode", "open the browser in the foreground", "apply to this, not in the background"] {
             var value = text; check(ExecutionMode.choice(&value) == false, "explicit Normal routing: \(text)")
         }
+        do {
+            var text = "Open Notes and never switch to foreground mode"
+            let mode = ExecutionMode.parse(&text)
+            check(mode.background == true && mode.foregroundForbidden && text == "Open Notes",
+                  "background preference and foreground prohibition are distinct")
+            text = "In the background: open Notes"
+            check(!ExecutionMode.parse(&text).foregroundForbidden, "background preference permits a later explicit switch")
+            text = "Type \"never use foreground\" into Notes"
+            check(!ExecutionMode.parse(&text).foregroundForbidden, "quoted text never creates a mode restriction")
+        }
         for text in ["in the background: open https://example.com", "read the file in background mode"] { var value = text; check(ExecutionMode.choice(&value) == true, "explicit Background routing") }
+        check(ExecutionMode.usesBrowserExtension(extensionPreferred: false, useExistingBrowserProfile: true),
+              "an existing browser target uses its signed-in profile even with the headless preference")
+        check(!ExecutionMode.usesBrowserExtension(extensionPreferred: false, useExistingBrowserProfile: false),
+              "ordinary browser tasks keep the configured private-worker preference")
+        check(ExecutionMode.usesBrowserExtension(extensionPreferred: true, useExistingBrowserProfile: false),
+              "ordinary browser tasks still follow the extension preference")
         for text in ["change the background color", "blur the people in the background", "type \"use normal mode\"", "calculate the normal mode of a distribution"] { var value = text; check(ExecutionMode.choice(&value) == nil, "task content is not execution mode: \(text)") }
         check(!Telegram.isBrowserJob("msg mom hi on whatsapp"), "Telegram msg on whatsapp takes the native path")
         check(!Telegram.isBrowserJob("in WhatsApp, send mom the youtube link"), "Telegram WhatsApp target is never a browser job")
@@ -262,11 +356,29 @@ final class TelegramAPI: URLProtocol {
         bad.handle(message("foreground: read this", extra: doc("stranger"), chat: 99)); try await settle()
         check(!TelegramAPI.bodies("getFile").contains { $0["file_id"] as? String == "stranger" }, "unpaired chats cannot access app")
 
+        do {
+            let (bot, worker, store) = bridge()
+            let origin: [String: Any] = ["forward_origin": ["type": "channel"]]
+            let forwardedFile = message(extra: doc("forwarded").merging(origin) { _, new in new }
+                .merging(["caption": "/new Send the forwarded file", "message_id": 1700]) { _, new in new })
+            let before = TelegramAPI.bodies("getFile").count
+            bot.handle(message("foreground: Send the forwarded text", extra: origin))
+            bot.handle(forwardedFile)
+            try await wait { TelegramAPI.texts().contains { $0.contains("Reply to the forwarded file") } }
+            check(store.records.isEmpty && TelegramAPI.bodies("getFile").count == before, "forwarded instructions and captions never execute or stage files")
+            bot.handle(message("foreground: Summarize this attachment", extra: ["reply_to_message": forwardedFile]))
+            try await wait { worker.submitted.count == 1 }
+            check(worker.selectedFiles.count == 1 && worker.submitted[0].contains("Summarize this attachment")
+                  && !worker.submitted[0].contains("Send the forwarded file"), "direct reply uses a forwarded attachment as data")
+            worker.complete()
+        }
+
         let (conversation, worker, store) = bridge()
         conversation.handle(message("foreground: fill the sample form")); try await wait { worker.submitted.count == 1 }
         worker.narration = "Filling contact details"; store.update(worker.taskRecordID, completedSteps: 2)
         worker.question = .init(text: "Which location?"); store.update(worker.taskRecordID, state: .waiting)
         conversation.ask("Which location?", options: ["Delhi", "Mumbai"], sensitive: false, from: worker)
+        await conversation.waitForDelivery()
         try await wait { TelegramAPI.option("Delhi") != nil }
         let oldQuestion = TelegramAPI.option("Delhi")!
         let oldQuestionMessage = TelegramAPI.bodies("sendMessage").last { ($0["text"] as? String)?.contains("Which location?") == true }!["_responseMessageID"] as! Int
@@ -292,15 +404,34 @@ final class TelegramAPI: URLProtocol {
         conversation.handle(message("/screenshot")); conversation.handle(message("/status")); conversation.handle(message("secret answer"))
         try await wait { TelegramAPI.texts().contains { $0.contains("screenshots are paused") } }
         check(worker.captures == capturesBefore + 1 && worker.answers.count == 1 && !TelegramAPI.texts().contains { $0.contains("Secret internal password prompt") }, "private questions block remote answers and screenshots")
+        worker.question = .init(text: "Private connection approval details", localOnly: true)
+        let privateNotices = TelegramAPI.texts().filter { $0.contains("That one's private") }.count
+        conversation.handle(message("Allow connection request"))
+        try await wait { TelegramAPI.texts().filter { $0.contains("That one's private") }.count > privateNotices }
+        check(worker.answers == ["Delhi"] && !TelegramAPI.texts().contains { $0.contains("Private connection approval details") },
+              "local-only connection approval never accepts Telegram answers")
         worker.question = nil
         let review = ResultCard(title: "Form review", text: "Check the actual answers", items: (0..<25).map { .init(title: "Field \($0)", subtitle: String(repeating: "value ", count: 60), detail: "detail \($0)", link: nil) })
         let beforePresent = TelegramAPI.texts().count
         conversation.present(review, from: worker); try await settle()
         check(TelegramAPI.texts().count == beforePresent, "intermediate output does not create unsolicited review spam")
         worker.question = .init(text: "Please review these answers. Submit or edit?")
-        conversation.ask(worker.question!.text, options: ["Submit", "Edit"], sensitive: false, from: worker)
+        conversation.ask(worker.question!.text, options: ["Submit", "Edit"], sensitive: false, requiresReply: true, from: worker)
+        await conversation.waitForDelivery()
         try await wait { TelegramAPI.texts().contains { $0.contains("Field 24") } }
         check(TelegramAPI.texts().contains { $0.contains("detail 24") }, "submission review preserves all fields across chunks")
+        try await wait { TelegramAPI.option("Submit") != nil }
+        let approval = TelegramAPI.option("Submit")!
+        let approvalMessage = TelegramAPI.buttonMessage(approval)!
+        try await settle()
+        conversation.handle(message("Yes"))
+        tap(conversation, approval, messageID: approvalMessage + 1)
+        try await wait { TelegramAPI.texts().contains { $0.contains("Reply with text to the exact question") } }
+        check(worker.answers == ["Delhi"], "bare text and a button copied to another message cannot approve a form")
+        conversation.handle(message("Submit", extra: ["reply_to_message": ["message_id": approvalMessage]]))
+        try await wait { worker.answers == ["Delhi", "Submit"] }
+        tap(conversation, approval)
+        check(worker.answers == ["Delhi", "Submit"], "reply to the review consumes approval before a later button tap")
         let unicode = String(repeating: "👩🏽‍💻", count: 1000), chunks = Telegram.chunks(String(repeating: "👩🏽‍💻", count: 1000))
         check(chunks.joined() == unicode && chunks.allSatisfy { $0.utf16.count <= 3800 }, "message chunking preserves Unicode and Telegram limits")
         worker.question = nil
@@ -330,6 +461,40 @@ final class TelegramAPI: URLProtocol {
         parallel.handle(message("background: read https://example.com/second")); try await wait { browsers.count == 2 }
         parallel.handle(message("foreground: open Calculator")); try await wait { desktop.submitted.count == 1 }
         check(browsers.allSatisfy(\.isRunning) && desktop.isRunning && desktop.notes.isEmpty, "two browser tasks and one desktop task stay independent")
+        // A progress notice for the first task must never act on the more recently selected desktop task.
+        let watched = browsers[0].taskRecordID!
+        let watchedShort = String(watched.uuidString.prefix(8)).lowercased()
+        parallel.handle(message("/watch " + watchedShort, extra: ["message_id": 12345]))
+        func noticeID(_ prefix: String) -> Int? {
+            TelegramAPI.bodies("sendMessage").last { ($0["text"] as? String)?.hasPrefix(prefix + " #" + watchedShort) == true }?["_responseMessageID"] as? Int
+        }
+        try await wait { noticeID("Watching") != nil }
+        parallelStore.update(watched, completedSteps: 7)
+        parallel.refreshCards()
+        try await wait { noticeID("Progress") != nil }
+        try await settle()
+        let beforeRequests = browsers.map(\.captures)
+        let beforeDesktop = desktop.captures
+        for prefix in ["Watching", "Progress"] {
+            let notice = ["reply_to_message": ["message_id": noticeID(prefix)!]]
+            parallel.handle(message("/screenshot", extra: notice))
+            try await settle()
+        }
+        check(browsers[0].captures == beforeRequests[0] + 2 && desktop.captures == beforeDesktop && browsers[1].captures == beforeRequests[1],
+              "replies to watch confirmation and notice target just the watched task")
+        let unrecognized = ["reply_to_message": ["message_id": -71]]
+        for command in ["/pause", "/screenshot", "/open", "/stop", "pause", "stop"] {
+            parallel.handle(message(command, extra: unrecognized))
+        }
+        try await settle()
+        check(desktop.isRunning && desktop.captures == beforeDesktop && desktop.reveals == 0 &&
+              !RunSupervisor.shared.state(desktop.taskRecordID!).isPaused && desktop.notes.isEmpty &&
+              browsers.allSatisfy(\.isRunning), "unknown replies cannot control the selected task")
+        let wrongCard = ["reply_to_message": ["message_id": noticeID("Progress")!]]
+        parallel.handle(message("/stop " + String(desktop.taskRecordID!.uuidString.prefix(8)), extra: wrongCard))
+        check(desktop.isRunning && browsers[0].isRunning, "reply and explicit ID cannot disagree about the stop target")
+        parallel.handle(message("/watch off", extra: ["message_id": 12346, "reply_to_message": ["message_id": noticeID("Progress")!]]))
+        try await wait { TelegramAPI.texts().contains { $0.contains("Progress notices off for #" + watchedShort) } }
         parallel.handle(message("foreground: open TextEdit")); try await wait { parallelStore.queued.count == 1 }
         check(desktop.notes.isEmpty && desktop.submitted.count == 1, "new desktop task queues rather than steering current task")
         desktop.complete("Calculator is open"); try await wait { desktop.submitted.count == 2 }
@@ -339,8 +504,12 @@ final class TelegramAPI: URLProtocol {
             parallel.ask("Question \(index)", options: ["Answer \(index)"], sensitive: false, from: browser)
         }
         try await wait { TelegramAPI.option("Answer 1") != nil }
+        parallel.handle(message("yes", extra: wrongCard))
+        try await settle()
+        check(browsers.allSatisfy { $0.answers.isEmpty }, "a progress notice cannot act as an approval prompt")
         parallel.handle(message("yes")); try await wait { TelegramAPI.texts().contains { $0.contains("More than one task") } }
         check(browsers.allSatisfy { $0.answers.isEmpty }, "ambiguous plain answer cannot reach a random parallel task")
+        await parallel.waitForDelivery()
         tap(parallel, TelegramAPI.option("Answer 0")!); check(browsers[0].answers == ["Answer 0"] && browsers[1].answers.isEmpty, "parallel question buttons are task-scoped")
         // A second URL while a question waits is another request, never its answer.
         parallel.handle(message("background: read https://example.com/third")); try await wait { browsers.count == 3 }
@@ -356,12 +525,23 @@ final class TelegramAPI: URLProtocol {
         foreign.handle(message("/stop")); try await settle(); check(macWorker.isRunning, "Telegram stop never cancels unrelated Mac work")
 
         // Repeated Telegram delivery, restart review, and no accidental foreground slot reservation.
-        let (repeatBot, repeatWorker, _) = bridge()
+        let replayFile = root.appendingPathComponent("telegram-replay.sqlite")
+        let (repeatBot, repeatWorker, repeatStore) = bridge(storeFile: replayFile)
         let repeated = message("foreground: open Calculator", extra: ["message_id": 777])
         repeatBot.handle(repeated); try await wait { repeatWorker.submitted.count == 1 }
         repeatWorker.complete("Calculator opened")
         repeatBot.handle(repeated); try await settle()
         check(repeatWorker.submitted.count == 1, "duplicate Telegram delivery cannot execute the task twice")
+        let (reopenedBot, reopenedWorker, reopenedStore) = bridge(storeFile: replayFile)
+        reopenedBot.handle(repeated)
+        try await settle()
+        check(reopenedWorker.submitted.isEmpty && reopenedStore.records.map(\.id) == repeatStore.records.map(\.id)
+              && reopenedStore.records.first?.dispatchKey?.hasPrefix("telegram:") == true,
+              "replayed message cannot execute twice after restarting the bridge")
+        reopenedBot.handle(message("foreground: open Calculator", extra: ["message_id": 778]))
+        try await wait { reopenedWorker.submitted.count == 1 }
+        check(reopenedStore.records.count == 2, "a fresh Telegram message can intentionally repeat a task")
+        reopenedWorker.complete()
 
         let (restoredBot, restoredWorker, restoredStore) = bridge()
         let saved = restoredStore.enqueue("open Calculator", source: .telegram, background: false, conversationID: 42)!
@@ -377,6 +557,60 @@ final class TelegramAPI: URLProtocol {
         // The production TaskStore tests exercise redaction; this suite checks review without slot admission.
         check(restoredStore.reviewQueued(privateTask) && restoredStore.record(privateTask)?.state == .queued, "review-only transition does not start work")
         restoredStore.cancelQueued(privateTask)
+
+        do {
+            let (bot, worker, store) = bridge()
+            let stale: [String: Any] = ["message_id": 1705, "from": ["is_bot": true],
+                                       "caption": "🙋 Input needed · Submit the form?\n\nTap an option."]
+            bot.handle(message("Submit", extra: ["reply_to_message": stale]))
+            try await wait { TelegramAPI.texts().contains { $0.contains("Use /status for current work") } }
+            check(store.records.isEmpty && worker.submitted.isEmpty, "a reply to a pre-restart question cannot start a new task")
+            bot.handle(message("foreground: Submit fixture order"))
+            try await wait { worker.submitted.count == 1 }
+            let id = worker.taskRecordID!
+            let short = store.record(id)!.shortID
+            try await wait { TelegramAPI.control(short, .stop) != nil }
+            let previousStop = TelegramAPI.control(short, .stop)!
+            check(store.beginAction(id, kind: "Submit fixture order"), "create durable uncertain dispatch fixture")
+            store.finish(id, ok: false, answer: "Interrupted", interrupted: true)
+            worker.isRunning = false
+            bot.finished(answer: "Interrupted", ok: false, result: nil, from: worker)
+            bot.handle(message("try again in chrome"))
+            try await wait { TelegramAPI.texts().contains { $0.contains("Use /resume \(short) to inspect") } }
+            check(store.records.count == 1 && worker.submitted.count == 1, "a short retry cannot replay an interrupted task")
+            store.onReady = { [weak bot] id in bot?.startQueued(id, reviewed: true) }
+            bot.handle(message("/resume \(short)"))
+            try await wait { worker.submitted.count == 2 }
+            check(worker.taskRecordID == id && store.record(id)?.unverifiedAction == "Submit fixture order",
+                  "explicit resume preserves the original task and uncertain action")
+            tap(bot, previousStop)
+            check(worker.isRunning, "a control from the earlier attempt cannot stop the resumed task")
+            worker.complete("Inspected")
+        }
+
+        do {
+            let (recovery, _, store) = bridge()
+            store.recoveryBlock = { [weak recovery] in recovery?.recoveryIssue($0) }
+            let phone = store.enqueue("Check task", source: .telegram, background: false, conversationID: 42)!
+            let other = store.enqueue("Old chat", source: .telegram, background: true, conversationID: 70)!
+            let local = store.enqueue("Review a document", source: .mac)!
+            let scheduled = store.enqueue("Daily check", source: .mac, idempotencyKey: "schedule:sample")!
+            check(store.record(local)!.localCommand && !store.record(scheduled)!.localCommand && !store.record(phone)!.localCommand, "only a local command can feed implicit corrections")
+            store.finish(phone, ok: false, answer: "Stopped")
+            store.finish(other, ok: false, answer: "No answer")
+            var starts = [UUID]()
+            store.onReady = { starts.append($0) }
+            check(!store.requestResume(other) && store.record(other)?.state == .failed, "foreign chat recovery leaves original failure intact")
+            recovery.desktopLocked = { true }
+            check(!store.requestResume(phone) && store.record(phone)?.state == .cancelled, "lock blocks foreground recovery before requeue")
+            recovery.desktopLocked = { false }
+            recovery.setAccess(.files)
+            check(!store.requestResume(phone) && starts.isEmpty, "files-only access cannot restore task control")
+            recovery.setAccess(.paused)
+            check(!store.requestResume(phone) && starts.isEmpty, "paused access preserves prior result")
+            recovery.setAccess(.tasks)
+            check(store.requestResume(phone) && starts == [phone], "original paired chat can recover after re-enabling tasks")
+        }
 
         let (questionQueue, questionWorker, questionStore) = bridge()
         questionQueue.handle(message("foreground: read the sample form")); try await wait { questionWorker.submitted.count == 1 }
@@ -424,6 +658,23 @@ final class TelegramAPI: URLProtocol {
         check(missingStore.record(missing)?.state == .failed && missingWorker.taskRecordID == afterMissing, "missing attachment fails cleanly and does not strand the following task")
         missingWorker.complete()
 
+        do {
+            let (scoped, worker, _) = bridge()
+            let before = TelegramAPI.texts().count
+            scoped.handle(message("/watch", extra: ["message_id": 811]))
+            try await wait { TelegramAPI.texts().dropFirst(before).contains { $0.contains("No active tasks") } }
+            check(worker.submitted.isEmpty, "progress command with no active tasks offers history or a fresh task")
+            scoped.handle(message("foreground: open Calculator"))
+            try await wait { worker.taskRecordID != nil }
+            let id = worker.taskRecordID!
+            scoped.handle(message("foreground: read report", extra: doc("next-task").merging(["media_group_id": "next"]) { _, v in v }))
+            scoped.handle(message("/stop " + String(id.uuidString.prefix(8))))
+            try await wait { worker.submitted.count == 2 }
+            check(worker.taskRecordID != id && worker.selectedFiles.count == 1 && worker.submitted[1].contains("read report"),
+                  "stopping a named task keeps an unrelated attachment batch intact")
+            worker.complete()
+            scoped.setAccess(.paused)
+        }
         let (cancelled, cancelledWorker, _) = bridge()
         cancelled.handle(message("foreground: merge", extra: doc("cancel-album").merging(["media_group_id": "cancel"]) { _, v in v }))
         cancelled.handle(message("/stop")); try await Task.sleep(for: .milliseconds(1000))
@@ -486,10 +737,10 @@ final class TelegramAPI: URLProtocol {
         let failedAsset = ImageAsset(jpeg: Data("photo".utf8), source: "https://example.com/failure.jpg", title: "Failure fixture")
         let failedStart = TelegramAPI.bodies("sendPhoto").count
         TelegramAPI.lock.withLock { TelegramAPI.failPhotos = true }
-        let failedDelivery = await failedMedia.deliverImage(failedAsset, caption: "Fixture", from: failedWorker)
+        let failedDelivery = await failedMedia.deliverImageOutcome(failedAsset, caption: "Fixture", from: failedWorker)
         TelegramAPI.lock.withLock { TelegramAPI.failPhotos = false }
         let uncertainRetry = await failedMedia.deliverImage(failedAsset, caption: "Fixture", from: failedWorker)
-        check(!failedDelivery && !uncertainRetry && TelegramAPI.bodies("sendPhoto").count == failedStart + 1, "unacknowledged photo delivery fails closed without blind retry")
+        check(failedDelivery == .uncertain && !uncertainRetry && TelegramAPI.bodies("sendPhoto").count == failedStart + 1, "unacknowledged photo delivery fails closed without blind retry")
         failedWorker.complete("I described the image but did not send it")
         try await settle()
         check(failedStore.record(failedWorker.taskRecordID)?.state == .failed, "description without photo delivery cannot become Succeeded")
@@ -503,12 +754,15 @@ final class TelegramAPI: URLProtocol {
         let (outputs, outputWorker, outputStore) = bridge()
         let ownFile = root.appendingPathComponent("created-screenshot.png")
         try Data("fixture".utf8).write(to: ownFile)
+        let privateOutputsBefore = TelegramAPI.bodies("sendDocument").count
         outputs.handle(message("foreground: capture a local screenshot without sending it"))
         try await wait { outputWorker.submitted.count == 1 }
         outputWorker.outputFiles = [ownFile]
         outputStore.setOutputs(outputWorker.taskRecordID, files: [ownFile])
         outputWorker.complete("Screenshot saved locally")
         check(outputStore.record(outputWorker.taskRecordID)?.outputs == [ownFile.path], "created screenshot path is persisted with its exact task")
+        try await settle()
+        check(TelegramAPI.bodies("sendDocument").count == privateOutputsBefore && outputWorker.finalReads == 0, "local-only request never uploads task images or automatic captures")
         let offerBefore = TelegramAPI.texts().count
         outputs.handle(message("send it on WhatsApp to my own chat"))
         try await wait { outputWorker.submitted.count == 2 }
@@ -538,6 +792,10 @@ final class TelegramAPI: URLProtocol {
 
         // Remote copilot: runs started on the Mac, by a schedule or over MCP get the same card, questions and controls.
         let (mirror, macAgent, mirrorStore) = bridge()
+        let privateID = mirrorStore.enqueue("Private workspace request", source: .mac, workspaceID: UUID())!
+        mirror.mirror(macAgent, taskID: privateID, source: .mac)
+        check(!mirror.hasCard(for: privateID), "workspace requests stay off the paired chat")
+        mirrorStore.cancelQueued(privateID)
         let macID = mirrorStore.enqueue("Check the order status on example.com", source: .mac, background: true)!
         check(mirrorStore.start(macID), "mirrored fixture starts")
         macAgent.submit("Check the order status on example.com", background: true, taskID: macID)
@@ -558,6 +816,7 @@ final class TelegramAPI: URLProtocol {
         try await wait { TelegramAPI.texts().contains { $0.contains("Cancel the order?") && $0.contains("No answer in 10 min → I'll choose “No”") } }
         check(TelegramAPI.bodies("sendPhoto").count == photosBeforeQuestion + 1, "question arrives once, with a screenshot of the task target")
         check(TelegramAPI.texts().filter { $0.contains("Cancel the order?") }.count == 1, "duplicate question delivery is ignored")
+        await mirror.waitForDelivery()
         tap(mirror, TelegramAPI.option("No")!)
         check(macAgent.answers == ["No"], "option button answers the mirrored run")
         RunSupervisor.shared.answered(run: macID); macAgent.question = nil
@@ -623,30 +882,48 @@ final class TelegramAPI: URLProtocol {
         // Skip answers with the safest option; a second tap is idempotent.
         liveWorker.question = .init(text: "Pay for express shipping?")
         live.ask("Pay for express shipping?", options: ["Pay now", "Skip shipping upgrade"], sensitive: false, from: liveWorker)
+        await live.waitForDelivery()
         try await wait { TelegramAPI.option("Skip") != nil && TelegramAPI.texts().contains { $0.contains("Pay for express shipping?") } }
         let skip = TelegramAPI.option("Skip")!
         tap(live, skip); tap(live, skip)
         check(liveWorker.answers == ["Skip shipping upgrade"], "Skip picks the declining option, once")
         try await wait { Set(TelegramAPI.toasts().suffix(3)).isSuperset(of: ["Skipped", "Nothing to skip right now"]) }
         // Stop twice: one stop, one "already" toast; then Run again exactly once.
-        let stopButton = CallbackData.control(liveShort, .stop)
+        let stopButton = TelegramAPI.control(liveShort, .stop)!
         liveWorker.isRunning = true
         tap(live, stopButton)
         check(!liveWorker.isRunning, "Stop button stops the run")
         tap(live, stopButton)
         try await wait { TelegramAPI.toasts().suffix(3).contains { $0 == "This run has finished" || $0 == "Already stopping" } && TelegramAPI.toasts().suffix(3).contains("Stopping…") }
-        try await wait { TelegramAPI.cards().contains { $0.contains("⏹ <b>Stopped</b>") } }
-        let again = CallbackData.control(liveShort, .again)
+        try await wait { TelegramAPI.cards().contains { $0.contains("⏹ <b>Stopped</b>") } && TelegramAPI.control(liveShort, .again) != nil }
+        let again = TelegramAPI.control(liveShort, .again)!
         tap(live, again); tap(live, again)
         try await wait { liveWorker.submitted.count == 2 }
         check(liveWorker.submitted[1].contains("tidy my downloads folder") && liveWorker.modes.last == true, "Run again repeats the request in its mode")
         try await wait { Set(TelegramAPI.toasts().suffix(3)).isSuperset(of: ["Starting again", "Already started again"]) }
         liveWorker.complete("Tidied")
 
+        do {
+            let (retry, worker, store) = bridge()
+            let file = root.appendingPathComponent("fixture-to-expire.txt")
+            try Data("test".utf8).write(to: file)
+            let task = store.enqueue("Review this file", files: [file], source: .telegram, background: false, conversationID: 42)!
+            retry.startQueued(task, reviewed: true)
+            try await wait { worker.submitted.count == 1 }
+            worker.complete("Reviewed")
+            try FileManager.default.removeItem(at: file)
+            let short = store.record(task)!.shortID
+            try await wait { TelegramAPI.control(short, .again) != nil }
+            tap(retry, TelegramAPI.control(short, .again)!)
+            try await wait { TelegramAPI.toasts().contains(where: { $0.contains("attachment is missing") }) }
+            check(worker.submitted.count == 1, "run again cannot silently omit a missing attachment")
+        }
+
         // Unconfirmed finish: ⚠️ with the screenshot Clinqy saved; produced files come back as documents.
         let (unsure, unsureWorker, _) = bridge()
         unsure.handle(message("foreground: submit the expense form")); try await wait { unsureWorker.submitted.count == 1 }
-        let shot = root.appendingPathComponent("unconfirmed.png"); try Data("saved-shot".utf8).write(to: shot)
+        let shot = root.appendingPathComponent("unconfirmed.png"); try Data("untrusted-path".utf8).write(to: shot)
+        unsureWorker.finalShot = Data("saved-shot".utf8)
         let report = root.appendingPathComponent("expenses.csv"); try Data("a,b\n".utf8).write(to: report)
         unsureWorker.outputFiles = [report]
         let photosBeforeUnsure = TelegramAPI.bodies("sendPhoto").count
@@ -655,7 +932,48 @@ final class TelegramAPI: URLProtocol {
         let unsurePhoto = TelegramAPI.bodies("sendPhoto").last!
         check((unsurePhoto["_file_photo"] as? Data) == Data("saved-shot".utf8) && (unsurePhoto["caption"] as? String)?.hasPrefix("⚠️ <b>Done — one item I couldn't confirm</b>") == true, "unconfirmed result is ⚠️ with its screenshot")
         check((unsurePhoto["caption"] as? String)?.contains(shot.path) == false, "local screenshot path isn't sent as text")
+        check(unsureWorker.finalReads == 1, "only read the worker capture and never open a screenshot path in a reply")
         check((TelegramAPI.bodies("sendDocument").last?["_file_document"] as? Data) == Data("a,b\n".utf8), "produced file is sent as a document")
+
+        Config.overrides["TELEGRAM_AUTO_SCREENSHOTS"] = "0"
+        let (privateBot, privateWorker, _) = bridge()
+        let privateStart = TelegramAPI.bodies("sendPhoto").count
+        privateBot.handle(message("foreground: write up my notes"))
+        try await wait { privateWorker.submitted.count == 1 }
+        privateWorker.finalShot = Data("saved-shot".utf8)
+        privateWorker.outputFiles = [ownFile]
+        let privateFiles = TelegramAPI.bodies("sendDocument").count
+        privateWorker.complete("Private result")
+        try await wait { TelegramAPI.texts().contains { $0.contains("Private result") } }
+        try await settle()
+        check(privateWorker.finalReads == 0 && privateWorker.captures == 0 && TelegramAPI.bodies("sendPhoto").count == privateStart,
+              "automatic screenshots off blocks captures and completion photos")
+        check(TelegramAPI.bodies("sendDocument").count == privateFiles, "automatic screenshot setting also blocks task images sent as documents")
+        Config.overrides["TELEGRAM_TASK_DOCUMENTS"] = "0"
+        do {
+            let (restricted, worker, _) = bridge()
+            restricted.handle(message("foreground: prepare sample notes"))
+            try await wait { worker.submitted.count == 1 }
+            worker.outputFiles = [report]
+            worker.complete("Task files stay here")
+            try await wait { TelegramAPI.texts().contains { $0.contains("Task files stay here") } }
+            try await settle()
+            check(TelegramAPI.bodies("sendDocument").count == privateFiles, "separate generated file control blocks documents")
+        }
+        Config.overrides["TELEGRAM_TASK_DOCUMENTS"] = nil
+        Config.overrides["TELEGRAM_AUTO_SCREENSHOTS"] = nil
+        do {
+            let snapshot = TelegramTaskDocument.eligible([ownFile, report, report], excluding: [], images: false)
+            check(snapshot.count == 1 && snapshot.first?.read() == Data("a,b\n".utf8), "pin a regular task document and skip duplicate or disabled images")
+            let scratch = root.appendingPathComponent("replace-test.txt")
+            try Data("first".utf8).write(to: scratch)
+            let item = TelegramTaskDocument.eligible([scratch], excluding: [], images: false).first!
+            try Data("other".utf8).write(to: scratch, options: .atomic)
+            check(item.read() == nil, "do not send replacement task output at the same path")
+            let linked = root.appendingPathComponent("linked-task-output.txt")
+            try FileManager.default.createSymbolicLink(at: linked, withDestinationURL: scratch)
+            check(TelegramTaskDocument.eligible([linked, scratch], excluding: [scratch], images: true).isEmpty, "skip task output links and original inputs")
+        }
 
         // 429: waits retry_after and delivers once.
         let (limited, limitedWorker, _) = bridge()
@@ -778,6 +1096,279 @@ final class TelegramAPI: URLProtocol {
             check(photo["_file_photo"] as? Data == Data("long-view".utf8) && (photo["caption"] as? String)?.contains("a long line") == false, "a long result sends the photo first with a short caption")
             check((text["text"] as? String)?.contains("a long line of findings") == true && text["reply_markup"] != nil, "then the full result text with the buttons")
             try await settle()
+        }
+        do {
+            let (bot, worker, _) = bridge()
+            let work = root.appendingPathComponent("Work", isDirectory: true)
+            let sub = work.appendingPathComponent("Briefs", isDirectory: true)
+            let ledger = root.appendingPathComponent("release-test.sqlite")
+            let fm = FileManager.default
+            try fm.createDirectory(at: sub, withIntermediateDirectories: true)
+            let bytes = Data("original report".utf8)
+            let original = sub.appendingPathComponent("Project Brief.pdf")
+            try bytes.write(to: original)
+            try bytes.write(to: work.appendingPathComponent(".private.pdf"))
+            let other = root.appendingPathComponent("outside.txt")
+            try bytes.write(to: other)
+            try fm.createSymbolicLink(at: work.appendingPathComponent("escape.pdf"), withDestinationURL: other)
+            try fm.createSymbolicLink(at: work.appendingPathComponent("shortcut"), withDestinationURL: root)
+            try fm.linkItem(at: other, to: work.appendingPathComponent("hardlink.pdf"))
+            let owner = bot.fileRecipient!
+            bot.fileDesk = RemoteFileDesk(file: ledger)
+            guard let physical = realpath(work.path, nil) else { fatalError("missing fixture") }
+            defer { free(physical) }
+            bot.fileDesk.choose(URL(fileURLWithPath: String(cString: physical)), recipient: owner)
+            guard let grant = bot.fileDesk.grant else { fatalError(bot.fileDesk.issue ?? "grant missing") }
+            let results = try RemoteDocuments.search("pdf", grant: grant)
+            check(results.map(\.name) == ["Project Brief.pdf"], "exclude hidden files and linked destinations")
+            check((try? RemoteDocuments.search("../outside.txt", grant: grant)) == nil, "refuse paths")
+            let byName = try RemoteDocuments.search("PROJECT BRIEF.PDF", grant: grant)
+            check(byName.map(\.name) == ["Project Brief.pdf"], "full filename lookup matches work files without using a path")
+            try Data().write(to: work.appendingPathComponent("Empty.pdf"))
+            do {
+                _ = try RemoteDocuments.search("Empty.pdf", grant: grant)
+                fatalError("empty file should not be a selectable match")
+            } catch RemoteDocuments.Failure.size {}
+            let latest = try RemoteDocuments.search("latest pdf", grant: grant)
+            check(latest.map(\.name) == ["Project Brief.pdf"],
+                  "latest chooses an available file over a newer empty one")
+            check(RemoteDocuments.query("Get me the latest project brief.") == "latest project brief", "plain words route to file preview")
+            check(RemoteDocuments.query("How would I get the latest brief?") == nil, "explanations are not requests for documents")
+            bot.setAccess(.files)
+            let stamp = Int(Date().timeIntervalSince1970) + 5
+            bot.handle(message("Open Calendar", extra: ["date": stamp]))
+            try await settle()
+            check(worker.submitted.isEmpty && TelegramAPI.texts().contains { $0.contains("Files only is on") }, "files-only mode blocks agent control")
+            let count = TelegramAPI.bodies("sendDocument").count
+            let sender: [String: Any] = ["id": 42, "is_bot": false]
+            bot.handle(message("/file pdf", extra: ["from": sender, "message_id": 18080, "date": stamp]))
+            try await wait { TelegramAPI.texts("sendMessage").contains { $0.contains(RemoteDocuments.hash(bytes)) } }
+            try await settle()
+            let preview = TelegramAPI.bodies("sendMessage").last { ($0["text"] as? String)?.contains(RemoteDocuments.hash(bytes)) == true }!
+            let keyboard = (preview["reply_markup"] as! [String: Any])["inline_keyboard"] as! [[[String: String]]]
+            let action = keyboard[0][0]["callback_data"]!
+            let number = preview["_responseMessageID"] as! Int
+            check(TelegramAPI.bodies("sendDocument").count == count && action.utf8.count <= 64, "preview makes no upload")
+            func press(_ person: Int, _ card: Int) {
+                bot.handleTap(["id": UUID().uuidString, "from": ["id": person, "is_bot": false] as [String: Any],
+                               "message": message(extra: ["message_id": card]), "data": action])
+            }
+            press(24, number)
+            press(42, number + 1)
+            try await settle()
+            let wrongEdit = TelegramAPI.bodies("editMessageReplyMarkup").contains { $0["message_id"] as? Int == number + 1 }
+            check(TelegramAPI.bodies("sendDocument").count == count && !wrongEdit, "wrong sender and message cannot upload or dismiss another card")
+            press(42, number)
+            press(42, number)
+            try await wait { bot.fileDesk.receipts.first?.messageID != nil }
+            try await settle()
+            let uploads = TelegramAPI.bodies("sendDocument")
+            check(uploads.count == count + 1 && uploads.last?["_file_document"] as? Data == bytes, "approval releases frozen bytes only once")
+            bot.setAccess(.paused)
+            let pausedCount = TelegramAPI.bodies("sendMessage").count
+            bot.handle(message("/file pdf", extra: ["from": sender, "message_id": 18081, "date": stamp]))
+            try await settle()
+            check(TelegramAPI.bodies("sendMessage").count == pausedCount, "paused bot ignores new file requests")
+            bot.setAccess(.tasks)
+            bot.handle(message("Open Calendar", extra: ["date": stamp - 100]))
+            try await settle()
+            check(worker.submitted.isEmpty, "resume skips messages from prior access mode")
+            let restored = RemoteFileDesk(file: ledger)
+            check(restored.receipts.first?.digest == RemoteDocuments.hash(bytes) && restored.receipts.first?.messageID != nil, "digest and acceptance survive relaunch")
+            let retry = try await restored.decide(action, message: number, recipient: owner, chat: 42)
+            if case .expired = retry {} else { fatalError("old approval survived restart") }
+            let fresh = try await restored.search("brief", recipient: owner, chat: 42)!
+            let early = try await restored.decide(fresh.buttons[0]["callback_data"]!, message: 123, recipient: owner, chat: 42)
+            if case .loading = early {} else { fatalError("an early tap should leave the preview available") }
+            restored.bind(fresh, message: 123)
+            try Data("different report".utf8).write(to: original, options: .atomic)
+            do {
+                _ = try await restored.decide(fresh.buttons[0]["callback_data"]!, message: 123, recipient: owner, chat: 42)
+                fatalError("changed file should fail")
+            } catch RemoteDocuments.Failure.changed {}
+            try Data("second".utf8).write(to: sub.appendingPathComponent("other.pdf"))
+            let choice = try await restored.search("pdf", recipient: owner, chat: 42)!
+            check(choice.buttons.count == 3 && !choice.text.contains("SHA-256"), "multiple matches require a choice")
+            restored.bind(choice, message: 124)
+            let next = try await restored.decide(choice.buttons[0]["callback_data"]!, message: 124, recipient: owner, chat: 42)
+            guard case .choice(let card) = next else { fatalError("expected preview") }
+            restored.bind(card, message: 125)
+            let send = card.buttons[0]["callback_data"]!
+            guard case .release(let delivery) = try await restored.decide(send, message: 125, recipient: owner, chat: 42) else { fatalError("expected release") }
+            restored.record(delivery, message: nil)
+            let uncertain = RemoteFileDesk(file: ledger)
+            check(uncertain.receipts.count == 2 && uncertain.receipts.first?.messageID == nil, "lost receipt stays uncertain")
+            let duplicate = try await uncertain.search(delivery.snapshot.item.name, recipient: owner, chat: 42)
+            check(duplicate?.text.contains("earlier upload of these bytes is unconfirmed") == true,
+                  "a new preview warns about an unconfirmed delivery of this version")
+            let replay = try await restored.decide(send, message: 125, recipient: owner, chat: 42)
+            if case .expired = replay {} else { fatalError("replayed unconfirmed transfer") }
+            restored.revoke()
+            check(RemoteFileDesk(file: ledger).grant == nil, "revocation survives restart")
+            withExtendedLifetime(worker) {}
+        }
+        do {
+            let (bot, worker, store) = bridge()
+            var temporary: URL?
+            bot.transcribeNote = { file in temporary = file; return "Draft a thank you note." }
+            let voice: [String: Any] = ["voice": ["file_id": "speech", "duration": 4, "file_size": 4] as [String: Any]]
+            let initial = TelegramAPI.bodies("getFile").count
+            bot.handle(message(extra: voice))
+            try await settle()
+            check(TelegramAPI.bodies("getFile").count == initial, "disabled voice review avoids downloads")
+            bot.enableVoiceNotes(true)
+            bot.handle(message(extra: doc("staged-before-voice")))
+            try await wait { TelegramAPI.bodies("getFile").contains { $0["file_id"] as? String == "staged-before-voice" } }
+            try await settle()
+            bot.handle(message(extra: voice))
+            try await wait { TelegramAPI.option("Start background task") != nil }
+            func voiceMessage() -> Int {
+                TelegramAPI.bodies("sendMessage").last { ($0["text"] as? String)?.hasPrefix("Voice note · review") == true }!["_responseMessageID"] as! Int
+            }
+            func choose(_ key: String, _ messageID: Int, _ person: Int = 42) {
+                bot.handleTap(["id": UUID().uuidString, "from": ["id": person, "is_bot": false] as [String: Any],
+                               "message": message(extra: ["message_id": messageID]), "data": key])
+            }
+            let first = voiceMessage()
+            let start = TelegramAPI.option("Start background task")!
+            try await settle()
+            check(temporary != nil && !FileManager.default.fileExists(atPath: temporary!.path), "remove voice audio before review")
+            choose(start, first + 1)
+            choose(start, first, 55)
+            check(store.records.isEmpty && worker.submitted.isEmpty, "voice waits for exact sender and review message")
+            let quote: [String: Any] = ["message_id": first, "from": ["is_bot": true], "text": "Voice note · review\nDraft a thank you note."]
+            bot.handle(message("Summarize project notes", extra: ["reply_to_message": quote]))
+            try await wait { voiceMessage() != first }
+            try await settle()
+            choose(start, first)
+            check(store.records.isEmpty, "correcting a voice request invalidates the original")
+            let replacement = TelegramAPI.option("Start background task")!
+            choose(replacement, voiceMessage())
+            choose(replacement, voiceMessage())
+            try await wait { worker.submitted.count == 1 }
+            check(worker.submitted == ["Summarize project notes"] && worker.modes == [true] && store.records.first?.foregroundForbidden == true && worker.selectedFiles.isEmpty,
+                  "reviewed request starts once with foreground prohibited")
+            worker.complete()
+            bot.handle(message(extra: voice))
+            try await wait { TelegramAPI.option("Start background task") != replacement }
+            try await settle()
+            bot.enableVoiceNotes(false)
+            choose(TelegramAPI.option("Start background task")!, voiceMessage())
+            check(worker.submitted.count == 1, "disabling voice invalidates review")
+        }
+        do {
+            let (bot, worker, store) = bridge()
+            var locked = true
+            bot.desktopLocked = { locked }
+            bot.handle(message("foreground: Open the planning app"))
+            try await wait { store.queued.first?.requiresReview == true }
+            let item = store.queued.first!
+            check(worker.submitted.isEmpty && item.reviewReason?.contains("locked") == true, "defer foreground requests during lock")
+            bot.handle(message("/run " + item.shortID))
+            try await settle()
+            check(worker.submitted.isEmpty && store.queued.first?.requiresReview == true, "manual retry cannot bypass lock")
+            locked = false
+            try await settle()
+            check(worker.submitted.isEmpty, "unlock does not automatically execute")
+            bot.handle(message("/run " + item.shortID))
+            try await wait { worker.submitted.count == 1 }
+            check(worker.modes == [false], "explicit review starts original request after unlock")
+            locked = true
+            bot.handle(message("/screenshot"))
+            try await wait { TelegramAPI.texts().contains { $0.contains("before requesting a screenshot") } }
+            check(worker.captures == 0, "lock blocks screenshots")
+            store.finish(item.id, ok: false, answer: "Mac locked", interrupted: true)
+            check(store.recovery.contains { $0.id == item.id && $0.state == .interrupted }, "interrupted tasks stay recoverable")
+        }
+        do {
+            let (bot, worker, store) = bridge()
+            var drafts = [String]()
+            var reviewed: Scheduler.Item?
+            bot.saveAgentDraft = { raw in drafts.append(raw); return true }
+            bot.openScheduleDraft = { item in reviewed = item; return true }
+            let now = Int(Date().timeIntervalSince1970) + 5
+            func sendDraft(_ text: String, _ id: Int, extra: [String: Any] = [:], chat: Int = 42) {
+                bot.handle(message(text, extra: ["message_id": id, "date": now].merging(extra) { _, value in value }, chat: chat))
+            }
+            let schedule = "/schedule every weekday at 9am | Review sprint notes"
+            sendDraft("/agent Sam: Ask about Friday", 101)
+            sendDraft(schedule, 102)
+            check(drafts.isEmpty && bot.scheduleProposal == nil, "workspace commands require local opt-in")
+            bot.enableWorkspaceDrafts(true)
+            sendDraft("/agent Sam: stale", 103, extra: ["date": now - 60])
+            sendDraft("/agent Sam: quoted", 104, extra: ["reply_to_message": ["message_id": 31]])
+            sendDraft("/agent Sam: forwarded", 105, extra: ["forward_origin": ["type": "user"]])
+            sendDraft("/agent Sam: foreign", 106, chat: 74)
+            sendDraft("/agent Sam: attached", 107, extra: doc("fake"))
+            sendDraft("/agent@wrongbot Sam: wrong bot", 108)
+            sendDraft("/agent Sam: PRIVATE-TEST", 109)
+            sendDraft("/schedule tomorrow at 9am | PRIVATE-TEST", 110)
+            sendDraft("/schedule missing separator", 111)
+            bot.desktopLocked = { true }
+            sendDraft(schedule, 112)
+            sendDraft("/agent Sam: locked", 113)
+            check(drafts.isEmpty && bot.scheduleProposal == nil, "unsafe, unowned, malformed and pre-consent drafts rejected")
+            bot.desktopLocked = { false }
+            sendDraft("/agent Sam: Ask about Friday", 114)
+            sendDraft("/agent Sam: Ask about Friday", 114)
+            check(drafts == ["@Sam: Ask about Friday"], "agent command delivers a single addressed draft")
+            sendDraft(schedule, 115)
+            sendDraft("/schedule in 1 hour | Replace it", 116)
+            let proposed = bot.scheduleProposal
+            check(proposed?.rule == .weekdays && proposed?.request == "Review sprint notes" && proposed?.localHour == 9 &&
+                  reviewed == nil, "schedule parsed on receipt without saving or overwriting another proposal")
+            bot.desktopLocked = { true }
+            check(!bot.reviewSchedule() && reviewed == nil, "locked Mac cannot import a schedule")
+            bot.desktopLocked = { false }
+            check(bot.reviewSchedule() && reviewed == proposed && bot.scheduleProposal == nil && !bot.reviewSchedule(),
+                  "one local review opens one schedule editor")
+            sendDraft(schedule, 117)
+            bot.setAccess(.files)
+            sendDraft("/agent Sam: no", 118)
+            check(!bot.workspaceDrafts && bot.scheduleProposal == nil && drafts.count == 1 &&
+                  store.records.isEmpty && !worker.isRunning, "access changes discard drafts and no command started desktop work")
+            bot.setAccess(.paused)
+        }
+        do {
+            let (bot, worker, store) = bridge()
+            bot.handle(message("background: review the sprint calendar"))
+            try await wait { worker.taskRecordID != nil }
+            let id = worker.taskRecordID!
+            let short = String(id.uuidString.prefix(8)).lowercased()
+            let progress = "Progress #" + short
+            let card = "<b>Live</b> #" + short
+            worker.narration = "NEVER-IN-NOTICES"
+            worker.screenshot = Data("fixture".utf8)
+            bot.handle(message("/watch", extra: ["message_id": 200, "reply_to_message": ["message_id": -1]]))
+            bot.handle(message("/live nonexistent", extra: ["message_id": 201]))
+            bot.desktopLocked = { true }
+            bot.handle(message("/live", extra: ["message_id": 202]))
+            bot.handle(message("/watch", extra: ["message_id": 203]))
+            try await settle()
+            check(!TelegramAPI.texts().contains { $0.contains(card) || $0.contains("Watching #" + short) },
+                  "locked Mac, stale reply and wrong ID cannot select a run for remote updates")
+            bot.desktopLocked = { false }
+            bot.handle(message("/live #" + short, extra: ["message_id": 204]))
+            bot.handle(message("/watch " + short, extra: ["message_id": 205]))
+            try await wait { TelegramAPI.texts().contains { $0.contains(card) } && TelegramAPI.texts().contains { $0.contains("Watching #" + short) } }
+            store.update(id, completedSteps: 2)
+            bot.refreshCards()
+            try await wait { TelegramAPI.texts().contains { $0.hasPrefix(progress) && $0.contains("step 2") } }
+            bot.handle(message("/watch " + short, extra: ["message_id": 208]))
+            store.update(id, completedSteps: 3)
+            bot.refreshCards()
+            try await wait { TelegramAPI.cards().contains { $0.contains(card) && $0.contains("step 3") } }
+            let notices = TelegramAPI.texts().filter { $0.hasPrefix(progress) }
+            check(notices.count == 1 && !notices[0].contains("NEVER-IN-NOTICES") && worker.captures == 0 &&
+                  TelegramAPI.control(short, .takeover) != nil, "repeated /watch preserves throttling and compact card updates omit photos and narration")
+            bot.handle(message("/watch off", extra: ["message_id": 206]))
+            bot.handle(message("/live off", extra: ["message_id": 207]))
+            try await wait { TelegramAPI.texts().contains { $0.contains("Progress notices off for #" + short) } }
+            bot.refreshCards()
+            try await wait { worker.captures == 1 }
+            check(worker.submitted.count == 1 && worker.notes.isEmpty && worker.answers.isEmpty,
+                  "leaving compact mode restores normal card behavior without extra work")
+            bot.setAccess(.paused)
         }
         print("All Telegram attachment, routing, concurrency and conversation tests passed.")
     }

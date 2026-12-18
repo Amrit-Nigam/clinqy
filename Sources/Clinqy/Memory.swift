@@ -102,7 +102,13 @@ enum Memory {
         Thread.current.threadDictionary["clinqy.memory.batch"] = staged
         body()
         Thread.current.threadDictionary.removeObject(forKey: "clinqy.memory.batch")
-        if staged.dirty { write(staged.entries.map(\.line)) }
+        if staged.dirty && !write(staged.entries.map(\.line)) {
+            // Drop in-memory metadata for failed edits and do not record a change
+            // that never reached the facts file.
+            metaLock.withLock { meta = nil }
+            Task { @MainActor in Agent.writeLog("Couldn’t save learned facts. Check the memory file.") }
+            return
+        }
         if staged.metaDirty { saveMeta() }
         for change in staged.changes { record(old: change.old, new: change.new, why: change.why) }
     }

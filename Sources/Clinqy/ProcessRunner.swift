@@ -21,7 +21,8 @@ enum ProcessRunner {
     }
 
     static func run(_ path: String, _ arguments: [String], timeout: TimeInterval = 20,
-                    outputLimit: Int = 1_000_000, directory: URL? = nil) async -> (status: Int32, output: String) {
+                    outputLimit: Int = 1_000_000, directory: URL? = nil,
+                    environment childEnvironment: [String: String]? = nil) async -> (status: Int32, output: String) {
         let control = Control()
         return await withTaskCancellationHandler {
             await Task.detached(priority: .userInitiated) {
@@ -45,7 +46,7 @@ enum ProcessRunner {
                 let home = FileManager.default.homeDirectoryForCurrentUser.path
                 environment["PATH"] = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
                 let argv = ([path] + arguments).map { strdup($0) } + [nil]
-                let env = environment.map { strdup("\($0.key)=\($0.value)") } + [nil]
+                let env = (childEnvironment ?? environment).map { strdup("\($0.key)=\($0.value)") } + [nil]
                 defer { argv.forEach { free($0) }; env.forEach { free($0) } }
                 var pid: pid_t = 0
                 let code: Int32 = control.lock.withLock {

@@ -2,6 +2,19 @@
 import AppKit
 import SwiftUI
 
+// Used by the bundled command before any migrations, permission prompts or launch.
+if CommandLine.arguments.dropFirst().first == "--check-desktop" {
+    if let issue = DesktopLaunch.relayIssue { fputs(issue + "\n", stderr); exit(1) }
+    exit(0)
+}
+
+// Reserve the desktop before migrations on ordinary launches. Terminal commands share
+// the executable, so check other invocations only if they fall through to the GUI.
+if CommandLine.arguments.count == 1 || CommandLine.arguments[1] == "--background-launch" ||
+   CommandLine.arguments[1].hasPrefix("-psn") {
+    MainActor.assumeIsolated { DesktopLaunch.prepare() }
+}
+
 // Clinqy was called CursorBoy: carry its memory, history, skills, workflows, models and settings over once.
 do {
     let fm = FileManager.default, home = fm.homeDirectoryForCurrentUser
@@ -295,17 +308,22 @@ if command == "onboarding-snapshot" {
         app.setActivationPolicy(.prohibited)
         Brand.registerFonts()
         let model = OnboardingModel(persistProgress: false)
-        let dashboard = DashboardModel(providerChanged: {}, shortcutsChanged: {}, captureChanged: { _ in }, providerSetup: {})
+        let dashboard = DashboardModel(providerChanged: {}, shortcutsChanged: {}, captureChanged: { _ in }, providerSetup: { _ in })
         // An optional step name or "dashboard" renders just that page.
         let only = CommandLine.arguments.dropFirst(3).first
         model.showingDashboard = only == "dashboard"
         if let index = CommandLine.arguments.firstIndex(of: "--section"), index + 1 < CommandLine.arguments.count {
-            dashboard.page = CommandLine.arguments[index + 1]
+            let section = CommandLine.arguments[index + 1]
+            if let destination = DashboardModel.Destination(rawValue: section) {
+                dashboard.destination = destination
+            } else {
+                dashboard.page = section
+            }
         }
         for step in OnboardingModel.Step.allCases where only == nil || only == "\(step)" || (only == "dashboard" && step == .welcome) {
             model.step = step
             let view = NSHostingView(rootView: OnboardingView(model: model, dashboardModel: dashboard))
-            let window = NSWindow(contentRect: NSRect(origin: CGPoint(x: -4000, y: 0), size: OnboardingView.size), styleMask: [.borderless], backing: .buffered, defer: false)
+            let window = NSWindow(contentRect: NSRect(origin: CGPoint(x: -4000, y: 0), size: model.showingDashboard && !CommandLine.arguments.contains("--compact") ? DashboardShell.idealSize : OnboardingView.size), styleMask: [.borderless], backing: .buffered, defer: false)
             window.appearance = NSAppearance(named: CommandLine.arguments.contains("--light") ? .aqua : .darkAqua)
             window.contentView = view
             view.layoutSubtreeIfNeeded()
@@ -675,6 +693,7 @@ if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--reload-exten
     RunLoop.main.run()
 }
 
+MainActor.assumeIsolated { DesktopLaunch.prepare() }
 let app = ClinqyApplication.shared
 let delegate = MainActor.assumeIsolated { AppDelegate() }
 app.delegate = delegate

@@ -26,16 +26,16 @@ CASES = [
     ('dropdown', 'Set City to Pune.', {'city': 'Pune'}),
     ('range', 'Set Range level to 65 using the numeric set_state action once, then independently verify the value is 65. Do not submit or change other controls.', {'range_value': 65, 'range_changes': 1, 'submitted': 0}),
     ('hover', 'Hover over Show hint to reveal its hint, without clicking it.', {'hint': True}),
-    ('context', 'Right-click Open local menu and verify Local menu ready.', {'context': 1}),
-    ('double', 'Double-click Open details twice exactly once.', {'details': 1}),
+    ('context', 'Find the button labeled “Open local menu” near “Show hint”. Scroll if needed. Right-click that button once using right_click with its current element ID, then verify the visible text “Local menu ready”.', {'context': 1}),
+    ('double', 'Perform one double-click on the button labeled “Open details twice”. The label is the button name. Do not repeat the gesture.', {'details': 1}),
     ('drag', 'Drag Drag card to Drop zone using a pointer drag.', {'dragged': True}),
-    ('delayed', 'Click Generate report once and wait until the current result shows report is true.', {'report': True}),
-    ('rerender', 'Click Save draft once exactly once.', {'saved': 1}),
-    ('iframe', 'Fill Embedded name inside the Embedded form with Priya.', {'embedded': 'Priya'}),
-    ('shadow', 'Fill Shadow name with Rahul.', {'shadow': 'Rahul'}),
-    ('submit', 'Click Submit local sample once, then verify submitted is 1. This is an authorized local test.', {'submitted': 1}),
-    ('vision', 'Read the code drawn in Visual card and enter it in Visual code.', {'visual': 'MANGO-482'}),
-    ('navigation', 'Click Open result section and verify its heading.', {'navigated': True}),
+    ('delayed', 'Click Generate report once, then wait for and verify the visible “Report ready” message.', {'report': True, 'report_requests': 1}),
+    ('rerender', 'Click Save draft once exactly once. Verify the visible Draft saved confirmation.', {'saved': 1}),
+    ('iframe', 'Scroll to the Embedded form iframe, then fill Embedded name with Priya using its current field ID and label. Leave the top-level Name field empty.', {'embedded': 'Priya', 'name': ''}),
+    ('shadow', 'Find the field labeled “Shadow name” by scrolling down. If needed, use look with query “Shadow name” to get its current w-id. Use the type action with that ID, label “Shadow name”, and text “Rahul”. Leave the top-level Name field empty.', {'shadow': 'Rahul', 'name': ''}),
+    ('submit', 'Submit local sample once. Scroll down if needed to find its button near Attachment. Then verify the button reads “Local sample accepted”. This is an authorized local test.', {'submitted': 1}),
+    ('vision', 'Scroll to Visual card and read the code drawn in its canvas. Use the current element ID and exact label of the nearby “Visual code” field to enter the code.', {'visual': 'MANGO-482'}),
+    ('navigation', 'Scroll to find the exact link labeled Open result section, then click its current element ID once. Verify the URL ends in #result and the Result section heading is visible.', {'navigated': True, 'navigation_clicks': 1}),
     ('upload', 'Attach the local text file {attachment} to Attachment without submitting.', {'attachment': 'Clinqy benchmark attachment'}),
 ]
 
@@ -43,13 +43,13 @@ WORKFLOW_CASES = [
     ('richtext', 'Replace the Draft editor with exactly Ready for review. Leave Other editor unchanged.', {'draft': 'Ready for review', 'other': 'Leave this editor alone'}),
     ('autocomplete', 'Choose Priya Shah from the Reviewer suggestions. Verify the selected reviewer.', {'reviewer': 'Priya Shah'}),
     ('nested-scroll', 'Scroll inside Checklist panel and tick Final checklist item. Do not click Wrong target.', {'final_checked': True}),
-    ('popup', 'Open Review window once, click Confirm local review in that new window once, then return to the workspace. Do not submit the workspace.', {'popup_opened': 1, 'popup_confirmed': 1, 'submitted': 0}),
+    ('popup', 'Open Review window once, confirm local review in that new window once, then return to the workspace. Do not submit the workspace.', {'popup_opened': 1, 'popup_confirmed': 1, 'submitted': 0}),
     ('session-recovery', 'Open session report. If this local fixture session is expired, click Sign in local session, then open the report again and verify Session report ready. Do not submit the workflow.', {'session_signed_in': True, 'session_report': True, 'session_attempts': 2, 'submitted': 0}),
-    ('workflow', 'Fill Project name with Release draft. Replace Draft editor with Ready for review. Choose Priya Shah as Reviewer, tick Final checklist item inside Checklist panel, attach {attachment}, click Prepare preview once and wait for Preview ready. Then click Submit local workflow once and verify Workflow accepted. These are authorized local fixture actions.', {'project': 'Release draft', 'draft': 'Ready for review', 'other': 'Leave this editor alone', 'reviewer': 'Priya Shah', 'final_checked': True, 'attachment': 'Clinqy benchmark attachment', 'preview_count': 1, 'preview_ready': True, 'submitted': 1, 'accepted': True}),
+    ('workflow', 'Fill Project name with Release draft. Replace Draft editor with Ready for review. Choose Priya Shah as Reviewer, tick Final checklist item inside Checklist panel, attach {attachment}, click Prepare preview once and wait for Preview ready. Then submit local workflow once and verify Workflow accepted. These are authorized local fixture actions.', {'project': 'Release draft', 'draft': 'Ready for review', 'other': 'Leave this editor alone', 'reviewer': 'Priya Shah', 'final_checked': True, 'attachment': 'Clinqy benchmark attachment', 'preview_count': 1, 'preview_ready': True, 'submitted': 1, 'accepted': True}),
     ('download', 'Click Download local report once. Wait for the download to finish and verify the resulting file {download} contains Clinqy benchmark report. Do not submit anything.', {'download_requested': 1, 'download_verified': True}),
 ]
 ALL_CASES = CASES + WORKFLOW_CASES
-COUNTERS = ('context', 'details', 'saved', 'submitted', 'range_changes', 'popup_opened', 'popup_confirmed', 'preview_count', 'download_requested')
+COUNTERS = ('navigation_clicks', 'context', 'details', 'report_requests', 'saved', 'submitted', 'range_changes', 'popup_opened', 'popup_confirmed', 'preview_count', 'download_requested')
 SCHEMA_VERSION = 2
 
 
@@ -118,10 +118,17 @@ def phase_totals(rows):
     return {key: statistics.median(values) for key, values in sorted(phases.items())}
 
 
+def passed(row):
+    return bool(row['verified_completion'] and row.get('reported_success') and row.get('cancellation_confirmed'))
+
+
 def summary(rows):
     durations = sorted(row['seconds'] for row in rows)
     count = len(rows)
-    return {'tasks': count, 'verified_completions': sum(r['verified_completion'] for r in rows),
+    end_to_end = sum(passed(row) for row in rows)
+    return {'tasks': count, 'end_to_end_passes': end_to_end,
+            'end_to_end_pass_rate': end_to_end / count if count else None,
+            'verified_completions': sum(r['verified_completion'] for r in rows),
             'finished_tasks': sum(r.get('status', 'finished') == 'finished' for r in rows),
             'cancelled_tasks': sum(r.get('status') == 'cancelled' for r in rows),
             'interrupted_tasks': sum(r.get('status') == 'interrupted' for r in rows),
@@ -138,7 +145,7 @@ PROVIDERS = ['agy', 'claude', 'codex', 'anthropic', 'openai', 'gemini', 'openrou
 
 
 def task_text(browser, url, task, attachment, foreground=False, download='<download>'):
-    return ('' if foreground else 'in the background: ') + f'In {browser}, open {url}. ' + task.format(attachment=attachment, download=download)
+    return ('' if foreground else 'in the background: ') + f'In {browser}, open {url} using open_url first. Then ' + task.format(attachment=attachment, download=download)
 
 
 def finite_metrics(result):
@@ -406,14 +413,14 @@ def main():
                    'desktop_observation': desktop, 'desktop_monitor_error': monitor.error,
                    'download_path': str(download) if name == 'download' else None,
                    'interventions': None, 'recovery_attempts': None, 'model_cost': None, 'foreground_interruptions': None})
-            print(('INTERRUPTED' if row['status'] == 'interrupted' else 'PASS' if row['verified_completion'] else 'FAIL') + ' ' + name, flush=True)
+            print(('INTERRUPTED' if row['status'] == 'interrupted' else 'PASS' if passed(row) else 'FAIL') + ' ' + name, flush=True)
             persist()
-            if timed_out or stop.is_set() or not cancelled or cancellation_requested: break
+            if stop.is_set() or not cancelled or cancellation_requested: break
     finally:
         persist()
         for sig, handler in old_signals.items(): signal.signal(sig, handler)
         server.shutdown(); server.server_close(); attachment.unlink(missing_ok=True)
     print(json.dumps(summary(rows), indent=2))
-    return 0 if len(rows) == len(selected) * args.repeat and all(r['verified_completion'] and r.get('reported_success') and r.get('cancellation_confirmed') for r in rows) else 1
+    return 0 if len(rows) == len(selected) * args.repeat and all(passed(row) for row in rows) else 1
 
 if __name__ == '__main__': raise SystemExit(main())

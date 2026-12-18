@@ -97,6 +97,63 @@ import AppKit
             try await Task.sleep(for: .milliseconds(500))
             return (id, otherID)
         }
+        func coordinateGuardChecks() async throws {
+            let fixture = """
+            <title>Coordinate guard fixture</title>
+            <style>body { width: 220vw; height: 220vh; } button, p { position: fixed; left: 80px; }
+            button { top: 40px; } p { top: 90px; }
+            canvas { position: fixed; top: 0; left: 0; background: navy; }</style>
+            <canvas width="50" height="50"></canvas>
+            <button onclick="window.scrollTo(120, 0); document.querySelector('#geometry').textContent = 'Viewport offset: ' + scrollX + ', ' + scrollY">Scroll viewport</button>
+            <p id="geometry">Viewport initial</p><p id="result" style="top: 130px">Pointer downs: 0</p>
+            <script>
+              let downs = 0;
+              document.addEventListener('pointerdown', event => {
+                if (!event.isTrusted) return;
+                document.querySelector('#result').textContent = 'Pointer downs: ' + ++downs;
+              });
+            </script>
+            """
+            let id = try await worker.newTab("data:text/html;base64," + Data(fixture.utf8).base64EncodedString(), select: false)
+            let observed = try await worker.command("snapshot", tabID: id)
+            guard let scrollButton = (observed["elements"] as? [[String: Any]])?
+                .first(where: { $0["text"] as? String == "Scroll viewport" })?["i"] as? Int else {
+                throw WorkerCDP.error("The coordinate fixture's scroll control was not observed")
+            }
+            func expectDowns(_ count: Int, after stage: String, snapshot: [String: Any]) async throws {
+                let result = try await worker.command("read", tabID: id, args: token(snapshot))
+                let lines = (result["text"] as? String ?? "").components(separatedBy: .newlines)
+                let downs = lines.first { $0.hasPrefix("Pointer downs: ") }
+                try check(downs == "Pointer downs: \(count)", "\(stage) expected \(count) pointer downs; fixture returned \(downs ?? "<missing>")")
+            }
+            func reject(_ args: [String: Any], snapshot: [String: Any], label: String) async throws {
+                do {
+                    _ = try await worker.command("cdpClick", tabID: id, args: token(snapshot, args))
+                } catch {
+                    checks += 1
+                    return
+                }
+                throw WorkerCDP.error(label)
+            }
+            let point = ["x": 5, "y": 5]
+            _ = try await worker.command("cdpClick", tabID: id, args: token(observed, point))
+            try await expectDowns(1, after: "fresh coordinate click", snapshot: observed)
+            _ = try await worker.command("click", tabID: id, args: token(observed, ["index": scrollButton]))
+            let scrolled = try await worker.command("read", tabID: id, args: token(observed))
+            try check((scrolled["text"] as? String ?? "").contains("Viewport offset: 120, 0"), "fixture moved horizontally before stale input")
+            try await reject(point, snapshot: observed, label: "stale viewport accepted a coordinate click")
+            try await expectDowns(1, after: "stale viewport rejection", snapshot: observed)
+
+            let current = try await worker.command("snapshot", tabID: id)
+            try await reject(["x": 5], snapshot: current, label: "missing y silently defaulted to zero")
+            try await reject(["x": true, "y": 5], snapshot: current, label: "boolean accepted as a screen coordinate")
+            try await reject(["x": 5, "y": -1], snapshot: current, label: "off-viewport coordinate was accepted")
+            try await reject(["x": 5, "y": 5, "index": "bad"], snapshot: current, label: "invalid indexed click silently used raw coordinates")
+            try await expectDowns(1, after: "invalid coordinate rejections", snapshot: current)
+            _ = try await worker.command("cdpClick", tabID: id, args: token(current, point))
+            try await expectDowns(2, after: "fresh coordinate click after scrolling", snapshot: current)
+            _ = try await worker.command("closeTab", tabID: id)
+        }
         func inputChecks(id: Int) async throws -> Int? {
             let snap = try await probe.command(worker, "snapshot", tabID: id)
             let imageList = try await probe.command(worker, "images", tabID: id)["images"] as? [[String: Any]] ?? []
@@ -551,6 +608,14 @@ import AppKit
             _ = try await probe.command(worker, "closeTab", tabID: rotatedTab)
         }
         do {
+            if ProcessInfo.processInfo.environment["CLINQY_CHROME_CHECKS"] == "coordinate-guard" {
+                worker.runStarted()
+                try await coordinateGuardChecks()
+                await worker.stop()
+                try? FileManager.default.removeItem(at: root)
+                print("PASS: \(checks) targeted Chrome coordinate guard checks")
+                return
+            }
             print("Chrome checks: setup"); fflush(stdout)
             let (id, otherID) = try await setup()
             if ProcessInfo.processInfo.environment["CLINQY_CHROME_CHECKS"] == "status-boundaries" {
@@ -583,6 +648,8 @@ import AppKit
             try await embeddedChecks()
             print("Chrome checks: freshness"); fflush(stdout)
             try await freshnessChecks()
+            print("Chrome checks: coordinate guard"); fflush(stdout)
+            try await coordinateGuardChecks()
             print("Chrome checks: gestures"); fflush(stdout)
             try await gestureChecks()
             print("Chrome checks: semantic status boundaries"); fflush(stdout)

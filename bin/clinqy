@@ -43,10 +43,41 @@ WF=~/Library/Application\ Support/Clinqy/workflows.json
 TOKEN=$(cat ~/.config/clinqy/cli-token 2>/dev/null)
 enc() { python3 -c 'import sys,urllib.parse;print(urllib.parse.quote(sys.argv[1], safe=""))' "$1"; }
 
+# Resolve a bundled wrapper through ~/.local/bin's symlink. A repo checkout keeps
+# using the installed app, while an extracted app uses its own native command.
+script_dir=${0:A:h}
+bundled_app=""
+if [[ ${script_dir:t} == Resources && ${script_dir:h:t} == Contents && -x "$script_dir/../MacOS/Clinqy" ]]; then
+  bundled_app=${script_dir:h:h}
+fi
+
+run_native() {
+  local app="${bundled_app:-/Applications/Clinqy.app}/Contents/MacOS/Clinqy"
+  [[ -x "$app" ]] || { echo "Clinqy isn't installed. Get it from https://clinqy.vercel.app (or run ./build.sh in the repo)"; exit 2; }
+  exec "$app" "$@"
+}
+
+open_clinqy() {
+  if [[ -n "$bundled_app" ]]; then
+    open -g -a "$bundled_app" "$@"
+  else
+    open -g "$@"
+  fi
+}
+
 ensure_app() {
+  if [[ -n "$bundled_app" ]]; then
+    "$bundled_app/Contents/MacOS/Clinqy" --check-desktop || exit 1
+  fi
   pgrep -x Clinqy >/dev/null && return
-  open -b com.amritnigam.clinqy 2>/dev/null || { echo "Clinqy isn't installed. Get it from https://clinqy.vercel.app (or run ./build.sh in the repo)"; exit 2; }
+  if [[ -n "$bundled_app" ]]; then
+    open_clinqy || exit 1
+  else
+    open -b com.amritnigam.clinqy 2>/dev/null || { echo "Clinqy isn't installed. Get it from https://clinqy.vercel.app (or run ./build.sh in the repo)"; exit 2; }
+  fi
   sleep 3
+  # A first launch creates the token after the shell command starts.
+  TOKEN=$(cat ~/.config/clinqy/cli-token 2>/dev/null)
 }
 
 wait_receipt() {
@@ -98,7 +129,7 @@ case $cmd in
       [[ -n $model ]] && q+="&model=$(enc $model)"
       (( relearn )) && q+="&relearn=1"
       (( agy )) && q+="&agy=1"
-      open -g "clinqy://qa?$q&out=$(enc $out)&token=$TOKEN"
+      open_clinqy "clinqy://qa?$q&out=$(enc $out)&token=$TOKEN"
       for i in $(seq 1 900); do [[ -s $out ]] && break; sleep 1; done
       [[ -s $out ]] || { echo "TIMEOUT  ${f#inline:}"; failed=1; continue; }
       reports+=($out)
@@ -147,21 +178,22 @@ PY
       id=$(uuidgen)
     fi
     ensure_app
-    open -g "clinqy://run?task=$(enc "$*")$flags&id=$id&token=$TOKEN" || exit 1
+    open_clinqy "clinqy://run?task=$(enc "$*")$flags&id=$id&token=$TOKEN" || exit 1
     if (( no_wait )); then print -r -- "$id"; else wait_receipt "$id"; fi
     ;;
   cancel)
     [[ ${1:-} == --receipt && -n ${2:-} && $# == 2 ]] || { echo "usage: clinqy cancel --receipt UUID" >&2; exit 2; }
     id=$2
     python3 -c 'import sys,uuid;uuid.UUID(sys.argv[1])' "$id" 2>/dev/null || { echo "Receipt must be a UUID" >&2; exit 2; }
-    open -g "clinqy://cancel?receipt=$id&token=$TOKEN" ;;
+    if [[ -n "$bundled_app" ]]; then "$bundled_app/Contents/MacOS/Clinqy" --check-desktop || exit 1; fi
+    open_clinqy "clinqy://cancel?receipt=$id&token=$TOKEN" ;;
   workflow)
     ensure_app
     name=${1:-}; shift 2>/dev/null
     q="name=$(enc "$name")"
     for kv in "$@"; do q+="&$(enc "${kv%%=*}")=$(enc "${kv#*=}")"; done
     id=$(uuidgen)
-    open -g "clinqy://workflow?$q&id=$id&token=$TOKEN"
+    open_clinqy "clinqy://workflow?$q&id=$id&token=$TOKEN"
     wait_receipt "$id" ;;
   workflows)
     python3 - "$WF" <<'PY'
@@ -176,20 +208,18 @@ PY
   page)
     ensure_app
     id="p$$-$RANDOM"; f=~/Library/Application\ Support/Clinqy/cli/$id.txt
-    open -g "clinqy://browser?cmd=${1:-page}&id=$id&token=$TOKEN"
+    open_clinqy "clinqy://browser?cmd=${1:-page}&id=$id&token=$TOKEN"
     for i in $(seq 1 60); do [[ -f $f ]] && break; sleep 0.25; done
     [[ -f $f ]] || { echo "No answer from Clinqy (is the browser open with the extension loaded?)"; exit 1; }
     out=$(<$f); rm -f $f; print -r -- "$out"
     [[ $out == ERROR:* ]] && exit 1; exit 0 ;;
   extension)
-    if [[ ${1:-} == install ]]; then exec /Applications/Clinqy.app/Contents/MacOS/Clinqy extension "$@"; fi
+    if [[ ${1:-} == install ]]; then run_native extension "$@"; fi
     ensure_app
-    open -g "clinqy://reload-extension?token=$TOKEN"; echo "Asked the browser(s) to reload the Clinqy extension." ;;
+    open_clinqy "clinqy://reload-extension?token=$TOKEN" && echo "Asked the browser(s) to reload the Clinqy extension." ;;
   control|stats|mcp|watch|replay|memory|model|models|connect|settings|permissions|doctor|update)
     # Handled by the app binary itself: stats [days] [--last], mcp, watch <app> <text>, replay <fixtures>, memory,
     # and the setup commands (model, connect, settings, permissions, doctor).
-    APP=/Applications/Clinqy.app/Contents/MacOS/Clinqy
-    [[ -x $APP ]] || { echo "Clinqy isn't installed. Get it from https://clinqy.vercel.app (or run ./build.sh in the repo)"; exit 2; }
-    exec $APP "$cmd" "$@" ;;
+    run_native "$cmd" "$@" ;;
   *) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0" ;;
 esac

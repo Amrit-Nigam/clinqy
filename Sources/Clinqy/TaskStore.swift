@@ -1,6 +1,13 @@
 import Foundation
 import Combine
 
+/// Persist the capability of a scheduled text turn on the occurrence itself. A retry must
+/// not acquire desktop tools if the owner changes the chat's composer mode or deletes a schedule.
+enum ScheduledReply: String, Codable, CaseIterable {
+    case ask = "Ask"
+    case draft = "Draft"
+}
+
 /// Durable task state shared by the Mac UI and Telegram. Recovery never executes a stored request.
 @MainActor
 final class TaskStore: ObservableObject {
@@ -82,17 +89,38 @@ final class TaskStore: ObservableObject {
         var updatedAt = Date()
         var requiresReview = false
         var conversationID: Int64?
+        var workspaceID: UUID?
+        var scheduledReply: ScheduledReply?
+        var includeChatHistory: Bool?
         var reviewReason: String?
         var coordinating: Bool?
         var parentID: UUID?
         var outputs: [String]?
         var requirements: [Requirement]?
         var pendingProvenance: PendingProvenance?
+        var foregroundForbidden: Bool?
         var pendingActionID: UUID?
         var checklist: [ChecklistItem]?
         var phaseTimings: [String: Double]?
         var openChecklist: [ChecklistItem] { (checklist ?? []).filter { !$0.complete && $0.supersededAt == nil } }
         var openRequirements: [Requirement] { (requirements ?? []).filter { !$0.satisfied } }
+
+        var isScheduled: Bool {
+            guard let key = dispatchKey else { return false }
+            return key.hasPrefix("schedule:") || key.hasPrefix("schedule-now:") || key.hasPrefix("workflow:")
+        }
+
+        // Older records can contain a foreground fallback from a previous run.
+        // Scheduling and parallel browser execution both promise background-only work.
+        mutating func enforceBackgroundPolicy() {
+            if isScheduled || parentID != nil { foregroundForbidden = true }
+            if foregroundForbidden == true { background = true }
+        }
+
+        /// Command-bar history is also the source for implicit "continue" and automatic corrections.
+        var localCommand: Bool {
+            source == .mac && workspaceID == nil && parentID == nil && dispatchKey == nil
+        }
 
         var shortID: String { String(id.uuidString.prefix(8)).lowercased() }
         var status: String {
@@ -114,6 +142,22 @@ final class TaskStore: ObservableObject {
     @Published private(set) var records: [Record] = []
     @Published private(set) var storageError: String?
     var onReady: ((UUID) -> Void)?
+    /// The runtime checks pairing, live worker ownership and capacity before mutating a recovered record.
+    var recoveryBlock: ((Record) -> String?)?
+
+    func recoveryIssue(_ item: Record) -> String? {
+        if let reason = item.reviewReason, reason.contains("Private values") { return reason }
+        if item.dispatchKey?.hasPrefix("workflow:") == true,
+           item.completedSteps > 0 || item.lastConfirmedStep != nil || item.pendingAction != nil ||
+           item.unverifiedAction != nil || !actionHistory(item.id, limit: 1).isEmpty {
+            return "This workflow already started. Check the outcome before starting a new task. Replaying it could repeat an earlier step."
+        }
+        if let parent = record(item.parentID), !parent.state.terminal {
+            return "Wait for the parent task to finish before recovering this part."
+        }
+        if !item.background, activeForeground != nil { return "Wait for the current foreground task to finish." }
+        return recoveryBlock?(item)
+    }
     private let redact: (String) -> String
     private var database: SQLiteDatabase?
     private var positions: [UUID: Int] = [:]
@@ -139,7 +183,7 @@ final class TaskStore: ObservableObject {
             }
             // Keep unfinished work and a recent UI window in memory. All older records remain addressable in SQL.
             let rows = try db.rows("SELECT payload FROM tasks WHERE state IN ('queued','running','waiting','needsAttention','interrupted') OR id IN (SELECT id FROM tasks ORDER BY updated DESC LIMIT 500) ORDER BY updated")
-            records = try rows.map { try JSONDecoder().decode(Record.self, from: Data($0[0].utf8)) }
+            records = try rows.map { try Self.decodeRecord($0[0]) }
             try db.transaction {
                 for index in records.indices {
                     switch records[index].state {
@@ -201,18 +245,26 @@ final class TaskStore: ObservableObject {
     var recovery: [Record] { records.filter { $0.state == .interrupted || ($0.state == .queued && $0.requiresReview) } }
 
     @discardableResult
-    func enqueue(_ request: String, files: [URL] = [], source: Source, background: Bool = true, conversationID: Int64? = nil, idempotencyKey: String? = nil, parentID: UUID? = nil) -> UUID? {
+    func enqueue(_ request: String, files: [URL] = [], source: Source, background: Bool = true, conversationID: Int64? = nil, idempotencyKey: String? = nil, parentID: UUID? = nil, foregroundForbidden: Bool = false, workspaceID: UUID? = nil, scheduledReply: ScheduledReply? = nil, includeChatHistory: Bool? = nil) -> UUID? {
+        if scheduledReply != nil {
+            guard source == .mac, workspaceID != nil, files.isEmpty, background, idempotencyKey?.hasPrefix("schedule") == true else { return nil }
+        }
         if let idempotencyKey {
             if let existing = records.first(where: { $0.dispatchKey == idempotencyKey }) { return existing.id }
             if let existing = stored("SELECT payload FROM tasks WHERE json_extract(payload, '$.dispatchKey')=? LIMIT 1", [idempotencyKey]).first { return existing.id }
         }
         let clean = redact(request)
-        let item = Record(request: clean, files: files.map(\.path), source: source, background: background,
+        let item = Record(request: clean, files: files.map(\.path), source: source, background: foregroundForbidden || background,
                           requiresReview: clean != request, conversationID: conversationID,
                           reviewReason: clean != request ? "Private values were removed from this request. Rewrite it without secrets before running it." : nil)
         var scheduled = item
         scheduled.dispatchKey = idempotencyKey
         scheduled.parentID = parentID
+        scheduled.workspaceID = workspaceID
+        scheduled.scheduledReply = scheduledReply
+        scheduled.includeChatHistory = scheduledReply == nil ? nil : includeChatHistory == true
+        if foregroundForbidden { scheduled.foregroundForbidden = true }
+        scheduled.enforceBackgroundPolicy()
         guard !corrupt else { return nil }
         do { try persist(scheduled); records.append(scheduled); positions[scheduled.id] = records.count - 1; trimPublishedRecords(); storageError = nil }
         catch { storageError = "Couldn't save task state. Work is stopped to preserve safe recovery."; return nil }
@@ -237,7 +289,7 @@ final class TaskStore: ObservableObject {
     @discardableResult
     func requestResume(_ id: UUID) -> Bool {
         guard let item = record(id), [.interrupted, .failed, .cancelled].contains(item.state),
-              item.reviewReason?.contains("Private values") != true else { return false }
+              recoveryIssue(item) == nil else { return false }
         guard change(id, { record in
             record.state = .queued
             record.stage = "Queued to inspect the existing outcome before continuing"
@@ -256,6 +308,27 @@ final class TaskStore: ObservableObject {
         return true
     }
 
+    @discardableResult
+    func requireBackground(_ id: UUID) -> Bool {
+        guard let item = record(id), !item.state.terminal else { return false }
+        guard item.foregroundForbidden != true else { return true }
+        return change(id) {
+            $0.foregroundForbidden = true
+            $0.background = true
+        }
+    }
+
+    /// A foreground request received during lock must not turn into input on the next unlock.
+    @discardableResult
+    func deferForUnlock(_ id: UUID) -> Bool {
+        guard let item = record(id), item.state == .queued, !item.requiresReview else { return false }
+        return change(id) {
+            $0.requiresReview = true
+            $0.stage = "Waiting for unlock and review"
+            $0.reviewReason = "The Mac was locked. Unlock it and review this request before starting."
+        }
+    }
+
     /// Explicitly review a restored queued request without consuming a slot before it can run.
     @discardableResult
     func reviewQueued(_ id: UUID) -> Bool {
@@ -267,6 +340,7 @@ final class TaskStore: ObservableObject {
     @discardableResult
     func update(_ id: UUID?, state: State? = nil, stage: String? = nil, completedSteps: Int? = nil, background: Bool? = nil) -> Bool {
         guard let id, let item = record(id), !item.state.terminal else { return id == nil }
+        guard background != false || item.foregroundForbidden != true else { return false }
         return change(id) {
             if let state { $0.state = state }
             if let stage { $0.stage = redact(stage) }
@@ -307,20 +381,28 @@ final class TaskStore: ObservableObject {
         // Legacy callers omit the dispatch ID. A readback must never borrow the reservation of
         // an earlier uncertain mutation merely because that reservation is still pending.
         let ticket = actionID ?? (item.pendingAction == kind ? item.pendingActionID : nil)
-        return change(id, journal: { db in
+        let ownsReservation = ticket != nil && item.pendingActionID == ticket && item.pendingAction == kind
+        let journal: ((SQLiteDatabase) throws -> Void)? = ownsReservation ? { db in
             if let ticket, let row = try db.rows("SELECT payload FROM action_journal WHERE id=? AND task_id=?", [ticket.uuidString, id.uuidString]).first {
                 var entry = try JSONDecoder().decode(ActionEntry.self, from: Data(row[0].utf8))
                 entry.state = outcome.isConfirmed ? .confirmed : outcome.delivery == .unknown ? .unknown : outcome.needsVerification ? .unverified : .rejected
                 entry.finishedAt = Date()
                 try self.persistEntry(entry, in: db)
             }
-        }) {
-            if (actionID == nil && $0.pendingAction == kind) || (actionID != nil && $0.pendingActionID == actionID) { $0.pendingAction = nil }
+        } : nil
+        return change(id, journal: journal) {
             $0.completedSteps = completedSteps
             $0.lastActionOutcome = outcome
             if outcome.isConfirmed { $0.lastConfirmedStep = kind }
-            if outcome.needsVerification { $0.unverifiedAction = kind; $0.pendingProvenance = provenance; $0.pendingActionID = ticket }
-            else if $0.unverifiedAction == nil, $0.pendingActionID == ticket { $0.pendingActionID = nil; $0.pendingProvenance = nil }
+            guard ownsReservation else { return }
+            $0.pendingAction = nil
+            if outcome.needsVerification {
+                $0.unverifiedAction = kind
+                if let provenance { $0.pendingProvenance = provenance }
+            } else {
+                $0.pendingActionID = nil
+                $0.pendingProvenance = nil
+            }
         }
     }
     func actionHistory(_ id: UUID, limit: Int = 100) -> [ActionEntry] {
@@ -462,7 +544,7 @@ final class TaskStore: ObservableObject {
         _ = change(id) { $0.outputs = files.map(\.path) }
     }
     @discardableResult
-    func finish(_ id: UUID?, ok: Bool, answer: String) -> Bool {
+    func finish(_ id: UUID?, ok: Bool, answer: String, interrupted: Bool = false) -> Bool {
         guard let id else { return true }
         return change(id, journal: { db in
             for row in try db.rows("SELECT payload FROM action_journal WHERE task_id=? AND state='prepared'", [id.uuidString]) {
@@ -473,6 +555,7 @@ final class TaskStore: ObservableObject {
         }) {
             let missingDeliverable = $0.openRequirements.contains { $0.kind == .deliverable && ($0.text.hasPrefix("/") || $0.text.hasPrefix("~")) }
             $0.state = answer == "Stopped" ? .cancelled : ok && $0.pendingAction == nil && $0.unverifiedAction == nil && $0.openChecklist.isEmpty && !missingDeliverable ? .succeeded : .failed
+            if interrupted { $0.state = .interrupted }
             let checked = ok && ($0.pendingAction != nil || $0.unverifiedAction != nil || !$0.openChecklist.isEmpty || missingDeliverable)
                 ? "Outcome not confirmed. Check the remaining task outcomes before retrying. " + answer : answer
             $0.stage = redact(checked)
@@ -484,7 +567,10 @@ final class TaskStore: ObservableObject {
         guard record(id)?.state == .queued else { return }
         _ = change(id) { $0.state = .cancelled; $0.stage = "Cancelled before starting" }
     }
-    func requestStart(_ id: UUID) { guard record(id)?.state == .queued else { return }; onReady?(id) }
+    func requestStart(_ id: UUID) {
+        guard let item = record(id), item.state == .queued, recoveryIssue(item) == nil else { return }
+        onReady?(id)
+    }
 
     private func change(_ id: UUID, journal: ((SQLiteDatabase) throws -> Void)? = nil, _ action: (inout Record) -> Void) -> Bool {
         guard !corrupt, var item = record(id) else { return false }
@@ -513,9 +599,14 @@ final class TaskStore: ObservableObject {
             : "INSERT OR IGNORE INTO tasks VALUES(?,?,?,?)"
         try database.execute(sql, [item.id.uuidString, item.state.rawValue, String(item.updatedAt.timeIntervalSince1970), payload])
     }
+    private static func decodeRecord(_ payload: String) throws -> Record {
+        var item = try JSONDecoder().decode(Record.self, from: Data(payload.utf8))
+        item.enforceBackgroundPolicy()
+        return item
+    }
     private func stored(_ sql: String, _ values: [String]) -> [Record] {
         guard let rows = try? database?.rows(sql, values) else { return [] }
-        return rows.compactMap { try? JSONDecoder().decode(Record.self, from: Data($0[0].utf8)) }
+        return rows.compactMap { try? Self.decodeRecord($0[0]) }
     }
     private func trimPublishedRecords() {
         guard records.count > 600 else { return }

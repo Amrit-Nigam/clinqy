@@ -5,6 +5,33 @@ import Foundation
         setenv("AGY_PATH", URL(fileURLWithPath: "tests/fake-agy.py").standardizedFileURL.path, 1)
         let image = Data([1, 2, 3]).base64EncodedString()
         var checks = 0
+        let first = UUID(), second = UUID()
+        let start = try Brain.conversation(first, provider: .agyCLI, model: "default")
+        precondition(!start.continuing)
+        _ = try await start.session.send("CASE:ok")
+        let next = try Brain.conversation(first, provider: .agyCLI, model: "default")
+        precondition(next.continuing && next.session === start.session)
+        _ = try await next.session.send("CASE:ok")
+        let other = try Brain.conversation(second, provider: .agyCLI, model: "default")
+        precondition(!other.continuing && other.session !== start.session)
+        do {
+            _ = try Brain.conversation(first, provider: .agyCLI, model: "default", textSystem: "isolated")
+            preconditionFailure("A text prompt inherited an automation session")
+        } catch {}
+        Brain.endSession(first)
+        precondition(!start.session.isAlive && !Brain.ownsSession(first) && Brain.hasSession(second))
+        let restarted = try Brain.conversation(first, provider: .agyCLI, model: "default")
+        precondition(!restarted.continuing && restarted.session !== start.session)
+        Brain.endAllSessions()
+        precondition(!other.session.isAlive && !restarted.session.isAlive)
+        checks += 6
+        do {
+            _ = try AgySession(system: "Text only", model: "default", provider: .agyCLI, requiresToolIsolation: true)
+            preconditionFailure("Text-only session accepted a tool-capable CLI")
+        } catch {
+            precondition(error.localizedDescription.contains("tools disabled"))
+            checks += 1
+        }
         for mode in ["skip", "error", "stale", "drop"] {
             let session = try AgySession(system: "Test agent", model: "default")
             if mode == "stale" { _ = try await session.send("CASE:ok", image: image) }

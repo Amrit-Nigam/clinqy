@@ -37,15 +37,20 @@ actor CodexAppServer {
     private var sending = false
     private var closed = false
     private var messages: [String: String] = [:]
-    private var messageOrder: [String] = []
+    private var legacyAnswer: String?
+    private var commentary: Set<String> = []
     private var finalMessage: String?
+    private var partial: (@Sendable (String) -> Void)?
+    private var finalItemID: String?
+    private var lastPartialAt: UInt64 = 0
     private var completion: Result<String, Error>?
     private var turnWaiter: CheckedContinuation<String, Error>?
 
     // Explicit disables are verified in effective config before any thread or inference is created.
     private static let disabledFeatures = ["apps", "plugins", "shell_tool", "unified_exec", "js_repl",
         "code_mode", "computer_use", "browser_use", "browser_use_external", "in_app_browser",
-        "in_app_local_automation", "multi_agent", "hooks", "plugin_hooks", "codex_hooks",
+        "in_app_local_automation", "multi_agent", "multi_agent_v2", "multi_agent_v2_dynamic_tools",
+        "runtime_agent_instances", "sleep_tool", "hooks", "plugin_hooks", "codex_hooks",
         "image_generation", "imagegenext", "memory_tool", "apply_patch_freeform"]
 
     init(executable: String, arguments: [String] = [], system: String, model: String = "", effort: String? = nil, timeout: TimeInterval = 120) {
@@ -61,18 +66,21 @@ actor CodexAppServer {
         catch { stop(error); throw error }
     }
 
-    func send(_ text: String, image: String?) async throws -> String {
+    func send(_ text: String, image: String?, partial: (@Sendable (String) -> Void)? = nil) async throws -> String {
         guard !closed else { throw failure("session is closed; start a new task") }
         guard !sending else { throw failure("a turn is already running") }
         sending = true
-        defer { sending = false }
+        defer { sending = false; self.partial = nil }
         return try await withTaskCancellationHandler {
             do {
                 try Task.checkCancellation()
                 if threadID == nil { try await prepare() }
                 try Task.checkCancellation()
                 guard let threadID, !closed else { throw failure("session stopped") }
-                turnID = nil; messages = [:]; messageOrder = []; finalMessage = nil; completion = nil
+                turnID = nil; messages = [:]; legacyAnswer = nil; commentary = []; finalMessage = nil; completion = nil
+                finalItemID = nil
+                lastPartialAt = 0
+                self.partial = partial
                 awaitingTurnStart = true; deferredEvents = []
                 var items: [[String: Any]] = [["type": "text", "text": text]]
                 if let image {
@@ -134,7 +142,8 @@ actor CodexAppServer {
         }
         var params: [String: Any] = ["cwd": directory.path, "ephemeral": true, "environments": [],
             "sandbox": "read-only", "approvalPolicy": "untrusted",
-            "baseInstructions": system + "\nReturn only the next assistant reply. All computer actions are performed by Clinqy. Do not call tools."]
+            "baseInstructions": system + "\nReturn only the next assistant reply. All computer actions are performed by Clinqy. Do not call tools.",
+            "developerInstructions": "This session supplies text to Clinqy. Never use Codex tools, spawn agents or call wait_agent. Clinqy handles waiting and parallel work itself. Express requested actions only in the reply format specified by Clinqy."]
         if !model.isEmpty { params["model"] = model }
         let result = try await request("thread/start", params)
         guard let thread = result.value["thread"] as? [String: Any], let id = thread["id"] as? String,
@@ -163,6 +172,7 @@ actor CodexAppServer {
             args += ["-c", "mcp_servers={" + entries.joined(separator: ",") + "}"]
         }
         p.executableURL = URL(fileURLWithPath: executable); p.arguments = args
+        p.environment = CLIEnvironment.child(for: executable)
         p.currentDirectoryURL = directory
         p.standardInput = stdin; p.standardOutput = stdout; p.standardError = stderr
         // A child can close stdin during a screenshot write. Suppress SIGPIPE on this pipe only, so
@@ -255,7 +265,7 @@ actor CodexAppServer {
     }
 
     private func event(_ method: String, _ params: [String: Any]) {
-        guard sending, params["threadId"] as? String == threadID else { return }
+        guard sending, !closed, completion == nil, params["threadId"] as? String == threadID else { return }
         if awaitingTurnStart {
             guard deferredEvents.count < 1000 else { stop(failure("too many events before turn acknowledgement")); return }
             deferredEvents.append((method, Object(value: params))); return
@@ -265,17 +275,44 @@ actor CodexAppServer {
         if method == "item/started" || method == "item/completed", let item = params["item"] as? [String: Any] {
             let type = item["type"] as? String ?? ""
             guard ["userMessage", "agentMessage", "reasoning", "contextCompaction"].contains(type) else {
-                stop(failure("server attempted a tool in a model-only session")); return
+                let name = String(type.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_") }.prefix(40))
+                stop(failure("unexpected item in a model-only session (" + (name.isEmpty ? "unknown" : name) + ")")); return
             }
-            if type == "agentMessage", let id = item["id"] as? String, let text = item["text"] as? String {
-                if messages[id] == nil { messageOrder.append(id) }; messages[id] = text
-                if item["phase"] as? String == "final_answer" { finalMessage = text }
+            if type == "agentMessage", let id = item["id"] as? String {
+                // Only a declared answer may reach the live parser. Commentary can
+                // include illustrative JSON and must never trigger an early action.
+                let phase = item["phase"] as? String
+                if let phase, phase != "final_answer" {
+                    commentary.insert(id)
+                    messages.removeValue(forKey: id)
+                    return
+                }
+                guard !commentary.contains(id) else { return }
+                if phase == "final_answer" { finalItemID = id }
+                guard let text = item["text"] as? String else { return }
+                messages[id] = text
+                if method == "item/completed" {
+                    if id == finalItemID { finalMessage = text }
+                    else if phase == nil { legacyAnswer = text }
+                }
             }
         } else if method == "item/agentMessage/delta", let id = params["itemId"] as? String, let text = params["delta"] as? String {
-            if messages[id] == nil { messageOrder.append(id) }; messages[id, default: ""] += text
+            guard !commentary.contains(id) else { return }
+            messages[id, default: ""] += text
+            if id == finalItemID, let partial, let value = messages[id] {
+                let now = DispatchTime.now().uptimeNanoseconds
+                if now - lastPartialAt >= 20_000_000 {
+                    partial(value)
+                    lastPartialAt = now
+                }
+            }
         } else if method == "turn/completed", let turn = params["turn"] as? [String: Any] {
-            let text = (finalMessage ?? messageOrder.last.flatMap { messages[$0] } ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if turn["status"] as? String == "completed", !text.isEmpty { complete(.success(text)) }
+            let answer = finalMessage ?? finalItemID.flatMap { messages[$0] }
+            let text = (answer ?? legacyAnswer ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if turn["status"] as? String == "completed", !text.isEmpty {
+                if let answer, !answer.isEmpty { partial?(answer) }
+                complete(.success(text))
+            }
             else { stop(failure("turn failed or was interrupted; it was not replayed")) }
         }
     }

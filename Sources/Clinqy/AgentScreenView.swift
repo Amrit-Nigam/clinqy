@@ -42,6 +42,7 @@ final class AgentScreenView: NSObject, NSWindowDelegate {
 
     /// Opens the view; with no hidden screen (this Mac couldn't make one) it shows the run's window itself instead.
     func show() {
+        guard !PlaybackMode.enabled else { TasksPanel.shared.show(); return }
         guard workerTab != nil || AgentScreen.bounds != nil else {
             Task { await Background.showLast() }
             return
@@ -110,8 +111,10 @@ final class AgentScreenView: NSObject, NSWindowDelegate {
     /// Once a run is over the picture doesn't change: one capture, not one every 250 ms.
     private var idleGeneration: Int?
 
+    func closePreview() { panel?.close() }
+
     private func refresh() async {
-        guard !capturing, panel?.isVisible == true,
+        guard !PlaybackMode.enabled, !capturing, panel?.isVisible == true,
               panel?.occlusionState.contains(.visible) == true else { return }
         let running = agent?.isRunning == true && agent?.runBackground == true
         let generation = ChromeWorker.shared.generation
@@ -168,7 +171,7 @@ final class AgentScreenView: NSObject, NSWindowDelegate {
     }
 
     private func canPublish(_ request: Int, generation: Int) -> Bool {
-        request == presentation && generation == ChromeWorker.shared.generation
+        !PlaybackMode.enabled && request == presentation && generation == ChromeWorker.shared.generation
             && panel?.isVisible == true && agent?.question?.sensitive != true
     }
 

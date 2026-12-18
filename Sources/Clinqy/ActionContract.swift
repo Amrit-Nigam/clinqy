@@ -4,6 +4,53 @@ import Foundation
 /// how it is classified for completion evidence. The standalone executor validates against it before any checkpoint
 /// or input, so an ignored argument can never change what an action means (for example `op` on a `type`).
 enum ActionContract {
+    /// Only pin one unambiguous positive result. A prerequisite or an instruction
+    /// to wait for a message to disappear is a different task.
+    static func clickResult(in request: String) -> String? {
+        let task = request.components(separatedBy: "\n\nPrevious Telegram task").first ?? request
+        guard let match = task.range(of: #"\bwait\s+for\s+(?:and\s+verify\s+)?(?:the\s+)?(?:exact\s+)?(?:text\s+)?["“][^"“”\r\n]{1,180}["”]"#,
+                                     options: [.caseInsensitive, .regularExpression]),
+              task[..<match.lowerBound].range(of: #"\b(?:click|tap)\b"#, options: [.caseInsensitive, .regularExpression]) != nil,
+              task.range(of: #"\b(?:never|without|avoid|not|don['’]t|unless|if|or)\s+(?:click|tap|wait)\b"#,
+                         options: [.caseInsensitive, .regularExpression]) == nil,
+              task[match.upperBound...].range(of: #"(?i)^\s*(?:to\s+|or\b)|\bwait\s+for\b"#, options: .regularExpression) == nil,
+              let quote = task[match].firstIndex(where: { $0 == "\"" || $0 == "“" }) else { return nil }
+        let target = task[task.index(after: quote)..<match.upperBound].dropLast().trimmingCharacters(in: .whitespaces)
+        return target.isEmpty ? nil : target
+    }
+
+    /// A coordinator may paraphrase the user's individual lines. Preserve a
+    /// result requirement only when the child maps to one unique original URL.
+    /// This never adds actions or changes the child's navigation target.
+    static func parentClickResult(parent: String, child: String) -> String? {
+        func url(_ text: String) -> String? {
+            guard let range = text.range(of: #"https?://[^\s]+"#, options: [.caseInsensitive, .regularExpression]),
+                  text[range.upperBound...].range(of: #"https?://"#, options: [.caseInsensitive, .regularExpression]) == nil else { return nil }
+            return String(text[range])
+        }
+        guard let link = url(child) else { return nil }
+        let current = parent.components(separatedBy: "\n\nPrevious Telegram task").first ?? parent
+        let lines = current.components(separatedBy: .newlines).filter { url($0) == link }
+        guard lines.count == 1 else { return nil }
+        return clickResult(in: lines[0])
+    }
+
+    /// A first-turn navigation followed by a result wait can omit the interaction
+    /// that produces the result. Ask for a fresh plan, never synthesize a click.
+    static func needsTriggerObservation(request: String, actions: [[String: Any]]) -> Bool {
+        guard let last = actions.last, (last["do"] as? String)?.lowercased() == "wait",
+              let expected = last["for"] as? String, !expected.isEmpty, last["gone"] as? Bool != true,
+              let navigation = actions.dropLast().last,
+              (navigation["do"] as? String)?.lowercased() == "open_url",
+              actions.dropLast(2).allSatisfy({ ($0["do"] as? String) == "plan" }) else { return false }
+        // Restrict this to explicit ordering. Waiting for a control to appear
+        // before clicking it, or for a document to load, is still useful.
+        guard let wait = request.range(of: #"\b(wait|watch)\b"#, options: [.caseInsensitive, .regularExpression]),
+              request[wait.upperBound...].localizedCaseInsensitiveContains(expected) else { return false }
+        return request[..<wait.lowerBound].range(of: #"\b(click|tap|press|select|choose|type|enter)\b"#,
+                                                 options: [.caseInsensitive, .regularExpression]) != nil
+    }
+
     struct Spec {
         /// Arguments the dispatcher reads (besides `do`). nil: not yet enumerated, only the global rules apply.
         let keys: Set<String>?
@@ -21,7 +68,7 @@ enum ActionContract {
         "right_click": Spec(keys: ["id", "x", "y"]),
         "double_click": Spec(keys: ["id", "x", "y"]),
         "drag": Spec(keys: ["id", "x", "y", "to_id", "to_x", "to_y"]),
-        "type": Spec(keys: ["id", "text", "submit", "mode", "expect"]),
+        "type": Spec(keys: ["id", "label", "text", "submit", "mode", "expect"]),
         "set_state": Spec(keys: ["id", "state", "text", "target"]),
         "set_value": Spec(keys: ["id", "value"]),
         "secondary_action": Spec(keys: ["id", "action"]),
@@ -29,14 +76,20 @@ enum ActionContract {
         "ask": Spec(keys: ["question", "options", "sensitive", "plan"]),
         "key": Spec(keys: ["keys", "expect"]),
         "scroll": Spec(keys: ["id", "dir", "direction", "unit", "amount"]),
+        "annotate": Spec(keys: ["marks"]),
         "open_app": Spec(keys: ["name"]),
         "open_url": Spec(keys: ["url"]),
         "menu": Spec(keys: ["path"]),
         "delegate": Spec(keys: ["jobs"]),
         "collect": Spec(keys: ["ids", "wait", "timeout"]),
+        "image": Spec(keys: ["index", "path", "send", "caption"]),
+        "snap": Spec(keys: ["send", "caption"]),
         "look": Spec(keys: ["query", "role"]),
         "plan": Spec(keys: ["steps", "supersede"]),
         "capabilities": Spec(keys: ["query"]),
+        "connections": Spec(keys: []),
+        "connection_tools": Spec(keys: ["connection", "query"]),
+        "connection_call": Spec(keys: ["connection", "tool", "arguments", "step"]),
         "paste_snaps": Spec(keys: []),
         "verify": Spec(keys: ["text", "url", "value", "id", "path", "contains", "seconds", "visual", "user_confirms", "sha256", "min_bytes", "step"]),
         "shell": Spec(keys: ["cmd"]),
@@ -52,11 +105,11 @@ enum ActionContract {
     /// Every action name the Mac standalone dispatcher routes. The prompt, parser and dispatcher are checked against it.
     static let supportedKinds: Set<String> = [
         "open_app", "open_url", "click", "hover", "right_click", "double_click", "drag", "type", "key", "choose", "scroll",
-        "menu", "window", "tab", "point", "mark", "read", "images", "image", "ask", "show", "verify", "assert", "snap",
+        "menu", "window", "tab", "point", "mark", "annotate", "read", "images", "image", "ask", "show", "verify", "assert", "snap",
         "paste_snaps", "pdf", "media", "upload", "review", "application", "email", "extract", "table", "event", "reminder",
         "files", "look", "wait", "recall", "remember", "remember_answer", "autofill", "think", "schedule", "dictionary",
         "applescript", "shell", "parallel_browser", "calendar", "set_state", "delegate", "collect", "plan", "capabilities",
-        "set_value", "secondary_action",
+        "set_value", "secondary_action", "connections", "connection_tools", "connection_call",
     ]
 
     /// Operations that only read. Only these two actions have a read-only `info` operation; `op` on anything else
@@ -70,7 +123,10 @@ enum ActionContract {
         var ranked: [(kind: String, score: Int)] = []
         for kind in supportedKinds.sorted() {
             let spec = specs[kind]
-            let aliases = kind == "set_state" ? "slider range checkbox switch numeric value" : kind == "look" ? "search filter observation role screenshot" : ""
+            let aliases = kind.hasPrefix("connection") ? "integration slack notion google gmail drive sheets mcp"
+                : kind == "set_state" ? "slider range checkbox switch numeric value"
+                : kind == "look" ? "search filter observation role screenshot"
+                : kind == "annotate" ? "draw arrow highlight line ring callout mark label" : ""
             var searchable = [kind, aliases]
             searchable.append(contentsOf: spec?.keys ?? [])
             searchable.append(contentsOf: spec?.ops ?? [])
@@ -93,6 +149,23 @@ enum ActionContract {
         }.joined(separator: "\n")
     }
 
+    static func sendsImage(_ action: [String: Any]) -> Bool {
+        (action["do"] as? String)?.lowercased() == "image" && sendsPhoto(action)
+    }
+
+    static func sendsPhoto(_ action: [String: Any]) -> Bool {
+        let kind = (action["do"] as? String)?.lowercased()
+        return (kind == "image" || kind == "snap") && isBool(action["send"]) && action["send"] as? Bool == true
+    }
+
+    static func mayInspectWhilePending(_ action: [String: Any]) -> Bool {
+        let kind = (action["do"] as? String ?? "").lowercased()
+        if kind == "image" { return !sendsImage(action) }
+        if kind == "tab" { return ["list", "look", "read", "switch"].contains(action["op"] as? String ?? "list") }
+        return ["images", "verify", "read", "look", "wait", "extract", "recall", "ask", "show", "point", "mark", "annotate",
+                "scroll", "assert", "review", "think", "plan", "capabilities", "connections", "connection_tools"].contains(kind)
+    }
+
     private static func isBool(_ value: Any?) -> Bool {
         guard let n = value as? NSNumber else { return false }
         return CFGetTypeID(n) == CFBooleanGetTypeID()
@@ -100,6 +173,72 @@ enum ActionContract {
     private static func isNumber(_ value: Any?) -> Bool {
         guard let n = value as? NSNumber else { return false }
         return CFGetTypeID(n) != CFBooleanGetTypeID() && n.doubleValue.isFinite
+    }
+
+    enum AnnotationShape: String, Sendable {
+        case arrow, highlight, line, ring, callout
+    }
+
+    private static func annotationProblem(_ action: [String: Any]) -> String? {
+        guard let marks = action["marks"] as? [[String: Any]], (1...8).contains(marks.count) else {
+            return "annotate needs an array of one to eight marks"
+        }
+        let allowed: Set<String> = ["shape", "label", "id", "x", "y", "w", "h", "to_id", "to_x", "to_y"]
+        func validID(_ raw: Any?) -> Bool {
+            guard let id = (raw as? String)?.lowercased(), let prefix = id.first, prefix == "w" || prefix == "e",
+                  let index = Int(id.dropFirst()), index >= 0 else { return false }
+            return id == "\(prefix)\(index)"
+        }
+        for mark in marks {
+            guard Set(mark.keys).isSubset(of: allowed), let raw = mark["shape"] as? String,
+                  let shape = AnnotationShape(rawValue: raw) else {
+                return "each mark needs shape arrow, highlight, line, ring or callout and documented arguments"
+            }
+            if let label = mark["label"], (label as? String).map({ !$0.isEmpty && $0.count <= 60 && !$0.contains(where: \.isNewline) }) != true {
+                return "an annotation label must be a single line of one to 60 characters"
+            }
+            if mark["id"] != nil {
+                guard validID(mark["id"]), ["x", "y", "w", "h"].allSatisfy({ mark[$0] == nil }) else {
+                    return "each mark needs either one current w-id or e-id, or x and y from the latest native screenshot"
+                }
+            } else {
+                guard isNumber(mark["x"]), isNumber(mark["y"]) else { return "each mark needs an id or numeric x and y" }
+                for key in ["w", "h"] where mark[key] != nil {
+                    guard isNumber(mark[key]), let size = mark[key] as? NSNumber, (2...2048).contains(size.doubleValue) else {
+                        return "mark width and height must be between 2 and 2048 screenshot pixels"
+                    }
+                }
+            }
+            let hasEnd = ["to_id", "to_x", "to_y"].contains { mark[$0] != nil }
+            if hasEnd {
+                guard [.arrow, .line].contains(shape) else { return "only arrow and line marks take a second endpoint" }
+                if mark["to_id"] != nil {
+                    guard validID(mark["to_id"]), mark["to_x"] == nil, mark["to_y"] == nil else {
+                        return "a second endpoint needs either to_id or numeric to_x and to_y"
+                    }
+                } else if !isNumber(mark["to_x"]) || !isNumber(mark["to_y"]) {
+                    return "a coordinate endpoint needs both numeric to_x and to_y"
+                }
+            }
+        }
+        return nil
+    }
+
+    static func browserTypeProblem(_ action: [String: Any], observedLabel: String?, requireLabel: Bool) -> String? {
+        guard requireLabel || action["label"] != nil else { return nil }
+        guard let id = action["id"] as? String, let observedLabel else {
+            return "Web typing needs the intended field's current w-id and label. Inspect the owned page for both."
+        }
+        guard let label = action["label"] as? String else {
+            return "Web typing needs the intended field's label as well as its w-id. Compare the requested field to the current listing."
+        }
+        func normalized(_ text: String) -> String {
+            text.split(whereSeparator: \.isWhitespace).joined(separator: " ").lowercased()
+        }
+        guard normalized(label) == normalized(observedLabel) else {
+            return "\(id) is labeled \(observedLabel.debugDescription), but the intended label was \(label.debugDescription). Look again for the intended field."
+        }
+        return nil
     }
 
     /// nil when the action is well formed; otherwise why it was refused before any input.
@@ -123,6 +262,10 @@ enum ActionContract {
             }
         }
         switch kind {
+        case "annotate":
+            return annotationProblem(action)
+        case "image", "snap":
+            if action["send"] != nil, !isBool(action["send"]) { return "\(kind) send must be true or false" }
         case "scroll":
             if action["dir"] != nil, action["direction"] != nil { return "scroll takes dir or direction, not both" }
             guard action["dir"] != nil || action["direction"] != nil else { return "scroll needs dir: up, down, left or right" }
@@ -131,6 +274,13 @@ enum ActionContract {
             if action["on"] != nil, !isBool(action["on"]) { return "window on must be true or false" }
             if action["on"] != nil, (action["op"] as? String)?.lowercased() != "fullscreen" { return "window on only applies to op fullscreen" }
         case "type":
+            if let rawLabel = action["label"] {
+                guard let label = rawLabel as? String, label.utf8.count <= 400,
+                      let id = action["id"] as? String, id.lowercased().hasPrefix("w"),
+                      let index = Int(id.dropFirst()), index >= 0 else {
+                    return "type label requires a browser w-id and a string of at most 400 bytes"
+                }
+            }
             if action["submit"] != nil, !isBool(action["submit"]) { return "type submit must be true or false" }
             if let mode = action["mode"] {
                 guard let name = (mode as? String)?.lowercased(), TextEditMode(rawValue: name) != nil else { return "type mode must be replace, insert or append" }
@@ -198,6 +348,23 @@ enum ActionContract {
             if let supersede = action["supersede"], !(supersede is [String]) { return "plan supersede must contain checklist ids" }
         case "capabilities":
             if let query = action["query"], !(query is String) { return "capabilities query must be text" }
+        case "connection_tools", "connection_call":
+            guard let connection = action["connection"] as? String, UUID(uuidString: connection) != nil else {
+                return "\(kind) needs a connection ID from connections"
+            }
+            if let rawQuery = action["query"], (rawQuery as? String).map({ $0.utf8.count <= 120 }) != true {
+                return "connection_tools query must be text up to 120 bytes"
+            }
+            if kind == "connection_call" {
+                if let step = action["step"], !(step is String) { return "connection_call step must be a checklist id" }
+                guard let tool = action["tool"] as? String,
+                      tool.range(of: #"^[A-Za-z0-9_.-]{1,128}$"#, options: .regularExpression) != nil,
+                      let args = action["arguments"] as? [String: Any],
+                      JSONSerialization.isValidJSONObject(args),
+                      let encoded = try? JSONSerialization.data(withJSONObject: args), encoded.count <= 4000 else {
+                    return "connection_call needs a discovered tool name and a JSON arguments object up to 4,000 bytes"
+                }
+            }
         case "verify":
             if let step = action["step"], !(step is String) { return "verify step must be a checklist id" }
             return verifyPredicate(action)
@@ -263,6 +430,11 @@ struct ActionExpectation: Equatable {
     enum Kind: String { case text, url, value }
     let kind: Kind
     let value: String
+
+    func matchesAppearanceWait(_ action: [String: Any]) -> Bool {
+        kind == .text && action["for"] as? String == value
+            && action["gone"] as? Bool != true && action["condition"] == nil
+    }
 
     /// nil for a well-formed (or absent) expectation; otherwise why it is refused.
     static func problem(_ raw: Any?) -> String? {

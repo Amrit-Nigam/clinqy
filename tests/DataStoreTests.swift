@@ -131,6 +131,24 @@ func makePDF(_ url: URL, pages: Int) {
             do { _ = try await Media.run(op, files: [video], options: ["out": video.path, "overwrite": true]) { _ in }; expect(false, "\(op) aliased output accepted") } catch {}
         }
         expect(text(video) == "not really video", "source untouched")
+        let temporary = root.appendingPathComponent("temporary-output.mp4")
+        let target = root.appendingPathComponent("review.mp4")
+        try "new".write(to: temporary, atomically: true, encoding: .utf8)
+        try "other".write(to: target, atomically: true, encoding: .utf8)
+        do { try Media.commit(temporary, to: target, replacing: nil); expect(false, "unexpected file overwritten") } catch {}
+        expect(text(target) == "other", "late output protected")
+        let original = try Media.Replacement.capture(target, overwrite: true)
+        try "changed".write(to: target, atomically: true, encoding: .utf8)
+        do { try Media.commit(temporary, to: target, replacing: original); expect(false, "edited file overwritten") } catch {}
+        expect(text(target) == "changed", "edited destination preserved")
+        try Media.commit(temporary, to: target, replacing: Media.Replacement.capture(target, overwrite: true))
+        expect(text(target) == "new", "confirmed replacement")
+        let cancelled = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            _ = try await Media.run("compress", files: [video], options: [:]) { _ in }
+        }
+        do { _ = try await cancelled.value; expect(false, "cancelled export started") }
+        catch is CancellationError {}
     }
 
     // (6) Profile answers.

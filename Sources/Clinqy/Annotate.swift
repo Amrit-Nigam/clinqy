@@ -19,6 +19,7 @@ final class AnnotationOverlay {
     private var completion: ((Annotation?) -> Void)?
 
     func begin(_ completion: @escaping (Annotation?) -> Void) {
+        guard !PlaybackMode.enabled else { completion(nil); return }
         guard windows.isEmpty else { return }
         self.completion = completion
         for screen in NSScreen.screens {
@@ -39,6 +40,8 @@ final class AnnotationOverlay {
         windows.first { $0.screen == NSScreen.main }?.makeKey() ?? windows.first?.makeKey()
         NSCursor.crosshair.push()
     }
+
+    func cancel() { if !windows.isEmpty { end(nil) } }
 
     private func end(_ annotation: Annotation?) {
         NSCursor.pop()

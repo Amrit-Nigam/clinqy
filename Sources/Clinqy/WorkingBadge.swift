@@ -23,6 +23,7 @@ final class WorkingBadge {
     }
 
     func show() {
+        guard !PlaybackMode.enabled else { return }
         if TaskExecution.current != nil { return } // Parallel jobs have their own colored task dock.
         visibilityGeneration += 1
         if panel == nil { build() }

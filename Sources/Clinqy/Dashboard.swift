@@ -3,7 +3,23 @@ import SwiftUI
 
 @MainActor
 final class DashboardModel: ObservableObject {
-    @Published var page = "Overview"
+    enum Destination: String, CaseIterable {
+        case home = "Dashboard", chats = "Chats", agents = "Agents", projects = "Projects"
+        case skills = "Skills", automations = "Automations", memory = "Memory", connections = "Connections", settings = "Settings"
+    }
+
+    @Published var destination: Destination = .home {
+        didSet { if destination != oldValue { status = "" } }
+    }
+    @Published var page = "Overview" { didSet { if page != oldValue { status = "" } } }
+    enum Entry { case overview, settings, provider }
+
+    /// Explicit entry points shouldn't inherit whichever tab was last open.
+    func open(_ entry: Entry) {
+        destination = entry == .settings ? .settings : .home
+        page = entry == .provider ? "AI & Model" : "Overview"
+        status = ""
+    }
     /// The window showing the dashboard is on screen (set by its window).
     var windowVisible: () -> Bool = { true }
     @Published var range = UsageRange.month
@@ -24,7 +40,7 @@ final class DashboardModel: ObservableObject {
     let shortcutsManaged = ProcessInfo.processInfo.environment["HOTKEY"] != nil ||
         ProcessInfo.processInfo.environment["TALK_HOTKEY"] != nil
     private let providerChanged: () -> Void
-    private let providerSetup: () -> Void
+    private let providerSetup: (Provider) -> Void
     private let shortcutsChanged: () -> Void
     private let captureChanged: (Bool) -> Void
     private var savedSettings: [String: String] = [:]
@@ -33,7 +49,7 @@ final class DashboardModel: ObservableObject {
     private var configurationTask: Task<Void, Never>?
 
     init(providerChanged: @escaping () -> Void, shortcutsChanged: @escaping () -> Void,
-         captureChanged: @escaping (Bool) -> Void, providerSetup: @escaping () -> Void) {
+         captureChanged: @escaping (Bool) -> Void, providerSetup: @escaping (Provider) -> Void) {
         self.providerChanged = providerChanged
         self.providerSetup = providerSetup
         self.shortcutsChanged = shortcutsChanged
@@ -45,19 +61,7 @@ final class DashboardModel: ObservableObject {
 
     var currentProvider: Provider { Provider(rawValue: selectedProvider) ?? Provider.current }
     var usesModelTiers: Bool { ![.codexCLI, .ollama, .compatible].contains(currentProvider) }
-    var modelManaged: Bool {
-        let environment = ProcessInfo.processInfo.environment
-        switch currentProvider {
-        case .ollama, .compatible: return environment["LOCAL_MODEL"] != nil
-        case .codexCLI: return environment["CODEX_MODEL"] != nil
-        case .agyCLI:
-            return environment["AGY_MODEL"] != nil ||
-                (Config.value("AGY_MODEL") == nil && environment["CLAUDE_MODEL"] != nil)
-        default:
-            return environment["CLAUDE_MODEL"] != nil ||
-                (Config.value("CLAUDE_MODEL") == nil && environment["AGY_MODEL"] != nil)
-        }
-    }
+    var modelManaged: Bool { ProcessInfo.processInfo.environment[currentProvider.modelSetting] != nil }
     var canSaveModel: Bool {
         if usesModelTiers && modelChoice != "custom" { return true }
         return !modelIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || currentProvider == .codexCLI
@@ -66,7 +70,11 @@ final class DashboardModel: ObservableObject {
         let model = currentProvider.model(Brain.defaultModel(for: currentProvider))
         return model.isEmpty ? "Provider default" : model
     }
-    var displayedTalkKey: String {
+    var savedSummonKey: String { savedSettings["HOTKEY"] ?? "ctrl+alt" }
+    var savedTalkKey: String { Self.talkLabel(savedSettings["TALK_HOTKEY"] ?? "") }
+    var shortcutsChangedByUser: Bool { summonKey != savedSummonKey || talkKey != savedSettings["TALK_HOTKEY"] }
+    var displayedTalkKey: String { Self.talkLabel(talkKey) }
+    private static func talkLabel(_ talkKey: String) -> String {
         if ["off", "none", "disabled"].contains(talkKey.lowercased()) { return "Off" }
         return talkKey.isEmpty ? "Same as summon · hold to talk" : talkKey
     }
@@ -96,14 +104,22 @@ final class DashboardModel: ObservableObject {
     }
 
     // CLI configuration checks can pump the run loop; keep them out of SwiftUI rendering.
-    private func refreshProviderStatus() {
+    func refreshProviderStatus(force: Bool = false) {
+        if force { configuredProviders = nil }
         configurationTask?.cancel()
         configurationTask = Task { [weak self] in
-            let configured = await Task.detached {
-                Set(Provider.allCases.filter { $0.isConfigured })
-            }.value
-            guard !Task.isCancelled else { return }
-            self?.configuredProviders = configured
+            await Provider.refreshLoginsAsync(force: force)
+            guard let self, !Task.isCancelled else { return }
+            configuredProviders = Set(Provider.allCases.filter { $0.isConfigured })
+            let active = Provider.current
+            if force {
+                let names = [Provider.claudeCLI, .codexCLI].map { $0.displayName + " · " + $0.login.rawValue }
+                status = names.joined(separator: "     ")
+            }
+            if active.rawValue != selectedProvider {
+                selectedProvider = active.rawValue
+                loadAppModel(for: active)
+            }
         }
     }
 
@@ -112,7 +128,7 @@ final class DashboardModel: ObservableObject {
         summary = UsageStore.summary(range: value)
     }
 
-    func setupProvider() { providerSetup() }
+    func setupProvider(_ provider: Provider) { providerSetup(provider) }
 
     func chooseProvider(_ raw: String) {
         guard !providerManaged, let provider = Provider(rawValue: raw) else { return }
@@ -166,17 +182,7 @@ final class DashboardModel: ObservableObject {
         let value = usesModelTiers && modelChoice != "custom"
             ? modelChoice
             : modelIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
-        let key: String
-        switch currentProvider {
-        case .ollama, .compatible: key = "LOCAL_MODEL"
-        case .codexCLI: key = "CODEX_MODEL"
-        case .agyCLI: key = "AGY_MODEL"
-        case .claudeCLI: key = "CLAUDE_MODEL"
-        case .anthropic: key = "ANTHROPIC_MODEL"
-        case .openai: key = "OPENAI_MODEL"
-        case .gemini: key = "GEMINI_MODEL"
-        case .openrouter: key = "OPENROUTER_MODEL"
-        }
+        let key = currentProvider.modelSetting
         do {
             try Config.write([key: value.isEmpty ? nil : value])
             savedModelState = modelDraft
@@ -257,8 +263,9 @@ final class DashboardModel: ObservableObject {
     }
 
     func resetTalkShortcut() {
+        guard !shortcutsManaged else { return }
         talkKey = ""
-        saveShortcuts()
+        status = "Save shortcuts to use the summon shortcut for voice."
     }
 
     func captureShortcut(talk: Bool) {
@@ -362,55 +369,20 @@ private final class ShortcutCaptureView: NSView {
 struct DashboardContentView: View {
     @ObservedObject var model: DashboardModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var appeared = false
-    @State private var chartVisible = false
 
-    private let pages = ["Overview", "Usage", "AI & Model", "Background", "Shortcuts"]
     @AppStorage("backgroundMode") private var backgroundMode = false
     @AppStorage("notificationsEnabled") private var notificationsEnabled = true
     @AppStorage("backgroundWebMode") private var backgroundWebMode = "extension"
-    private let surface = Brand.text.opacity(0.035)
+    private let surface = Brand.raised
     private let text = Brand.text
     private let muted = Brand.soft
     private let blue = Brand.blue
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            PageTitle(title: "Dashboard", text: model.currentProvider.displayName + " · " + model.modelName, bottomPadding: 0)
-            Picker("Dashboard section", selection: $model.page) {
-                ForEach(pages, id: \.self) { Text($0).tag($0) }
-            }
-            .labelsHidden().pickerStyle(.segmented)
-            .accessibilityLabel("Dashboard section")
-            if model.page == "Overview" || model.page == "Usage" {
-                HStack {
-                    Text("Usage period").font(Brand.mono(11)).foregroundStyle(muted)
-                    Spacer()
-                    Picker("Usage period", selection: Binding(get: { model.range }, set: { model.changeRange($0) })) {
-                        ForEach(UsageRange.allCases) { Text($0.rawValue).tag($0) }
-                    }
-                    .labelsHidden().pickerStyle(.menu).frame(width: 180)
-                }
-            }
-            pageContent
-                .id(model.page)
-                .transition(reduceMotion ? .identity : .opacity.combined(with: .offset(y: 6)))
-        }
-        .foregroundStyle(text)
-        .opacity(reduceMotion || appeared ? 1 : 0)
-        .offset(y: reduceMotion || appeared ? 0 : 6)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: model.page)
-        .onAppear {
-            model.refresh(settings: true)
-            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.22)) { appeared = true }
-        }
-        .onDisappear { appeared = false }
-        .onReceive(Timer.publish(every: 8, tolerance: 1, on: .main, in: .common).autoconnect()) { _ in
-            if model.windowVisible() { model.refresh() }
-        }
-    }
+    let setup: () -> Void
+    let launch: (WorkspaceShortcut, String) -> Void
+    let select: (DashboardModel.Destination) -> Void
 
-    @ViewBuilder private var pageContent: some View {
+    var body: some View {
         switch model.page {
         case "Usage": usagePage
         case "AI & Model": providerPage
@@ -420,58 +392,89 @@ struct DashboardContentView: View {
         }
     }
 
+    private var forcedBackground: Bool {
+        ["1", "on", "yes", "true"].contains((Config.value("BACKGROUND_TASKS") ?? "").lowercased())
+    }
+
+    private var forcedQuiet: Bool {
+        !NotificationPolicy.shouldPost(stored: true, env: ProcessInfo.processInfo.environment["CLINQY_NOTIFICATIONS"])
+    }
+
     private var backgroundPage: some View {
         VStack(alignment: .leading, spacing: 14) {
             card {
-                Toggle(isOn: $backgroundMode) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Work in the background").font(.system(size: 15, weight: .semibold))
-                        Text("Web tasks run in Clinqy’s own browser tabs while you keep browsing. File and supported service tasks run directly; native app work asks before switching to foreground. "
-                             + "Either way, a request can choose: say or type “in the background” or “not in the background”.")
-                            .font(.system(size: 11)).foregroundStyle(muted)
-                    }
-                }
-                .toggleStyle(.switch)
-            }
-            card {
-                Toggle(isOn: $notificationsEnabled) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Notifications").font(.system(size: 15, weight: .semibold))
-                        Text("Banners when a background task finishes or needs you. Off: questions stay answerable in Clinqy and Telegram.")
-                            .font(.system(size: 11)).foregroundStyle(muted)
-                    }
-                }
-                .toggleStyle(.switch)
-            }
-            card {
-                Picker("Web browser mode", selection: $backgroundWebMode) {
-                    Text("Signed-in browser tabs").tag("extension")
-                    Text("Separate headless Chrome").tag("headless")
-                }
-                Text("Signed-in browser tabs use the Clinqy extension in your connected browser profile. Tabs stay inactive and reuse website sessions, with a Clinqy group where supported. Other tabs stay yours. Password prompts and security dialogs may need your input. Changes apply to the next task.")
-                    .font(.system(size: 11)).foregroundStyle(muted)
-                Text("Headless Chrome sign-in").font(.system(size: 14, weight: .semibold))
-                Text("The optional headless mode uses a separate Chrome profile. Sign in here once, then finish sign-in before running headless tasks.")
-                    .font(.system(size: 11)).foregroundStyle(muted)
                 HStack {
-                    Button("Sign in…") { (NSApp.delegate as? AppDelegate)?.workerLogin() }.brand()
-                    Button("Finish sign-in") { (NSApp.delegate as? AppDelegate)?.finishWorkerLogin() }.brand()
+                    Text("Background work").font(.headline)
+                    Spacer()
+                    Button("View agents") { select(.agents) }.dashboardLink()
+                }
+                Toggle(isOn: forcedBackground ? .constant(true) : $backgroundMode) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Work in the background by default").font(.body.weight(.medium))
+                        Text(forcedBackground ? "Enabled by BACKGROUND_TASKS in your configuration."
+                             : "Name a different mode in a request to override this setting.")
+                            .font(.callout).foregroundStyle(muted)
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }.toggleStyle(.switch).disabled(forcedBackground)
+                    .accessibilityLabel("Work in the background by default")
+                Divider()
+                Toggle(isOn: forcedQuiet ? .constant(false) : $notificationsEnabled) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Task notifications").font(.body.weight(.medium))
+                        Text(forcedQuiet ? "Disabled by CLINQY_NOTIFICATIONS in your environment."
+                             : "Get a banner when work finishes or Clinqy needs your input.")
+                            .font(.callout).foregroundStyle(muted)
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }.toggleStyle(.switch).disabled(forcedQuiet)
+                    .accessibilityLabel("Task notifications")
+            }
+            card {
+                let webOverride = Config.value("BACKGROUND_WEB_MODE")
+                let mode = webOverride.map { $0 == "headless" ? "headless" : "extension" } ?? backgroundWebMode
+                HStack {
+                    Text("Browser for web tasks").font(.headline)
+                    Spacer()
+                    Picker("Browser for web tasks", selection: webOverride == nil ? $backgroundWebMode : .constant(mode)) {
+                        Text("Signed-in browser tabs").tag("extension")
+                        Text("Separate headless Chrome").tag("headless")
+                    }.labelsHidden().frame(width: 225).disabled(webOverride != nil)
+                }
+                if webOverride != nil {
+                    Text("Set by BACKGROUND_WEB_MODE in your configuration.").font(.callout).foregroundStyle(muted)
+                }
+                if mode == "headless" {
+                    Text("Headless Chrome sign-in").font(.system(size: 14, weight: .semibold))
+                    Text("This mode uses a separate Chrome profile. Sign in once, then select Finish sign-in before running a task.")
+                        .font(.system(size: 12)).foregroundStyle(muted)
+                    HStack {
+                        Button("Sign in…") { (NSApp.delegate as? AppDelegate)?.workerLogin() }.brand()
+                        Button("Finish sign-in") { (NSApp.delegate as? AppDelegate)?.finishWorkerLogin() }.brand()
+                    }
+                } else {
+                    Text("Clinqy opens an inactive tab using the extension and your existing sign-in. Choose an open browser in the command bar to work in a specific window.")
+                        .font(.system(size: 12)).foregroundStyle(muted)
                 }
             }
             card {
-                Text("When Clinqy asks").font(.system(size: 14, weight: .semibold))
+                Text("When Clinqy asks").font(.headline)
                 Picker("Asking level", selection: $model.autonomy) {
                     ForEach(Autonomy.allCases, id: \.rawValue) { level in Text(level.title).tag(level.rawValue) }
                 }
                 .disabled(model.autonomyManaged)
-                Text("Default: asks only before paying or booking, sending to someone, deleting permanently or posting publicly — never when your request already said to (“buy it”, “send it to Riya”, “submit the form”). “Ask once at the start” shows the plan first, then only money needs a yes. “Trusted” skips questions on the sites below and wherever you answered “Yes, always”. A request can also say “don't ask me” or “ask before anything”. Banking sites and password managers are always blocked (BLOCKED_ORIGINS / BLOCKED_APPS).")
-                    .font(.system(size: 11)).foregroundStyle(muted)
+                Text(askingHint).font(.system(size: 12)).foregroundStyle(muted)
+                    .fixedSize(horizontal: false, vertical: true)
                 TextField("Trusted sites, comma separated (e.g. github.com, notion.so)", text: $model.trustedSites)
                     .textFieldStyle(.roundedBorder)
                     .disabled(model.autonomyManaged)
                 HStack {
                     Button("Save") { model.saveAutonomy() }.brand().disabled(model.autonomyManaged)
-                    Button("Forget “always” answers") { model.forgetAlwaysAllow() }.brand()
+                    Button("Forget “always” answers") { confirmForget = true }.brand()
+                        .confirmationDialog("Forget all saved “always” answers?", isPresented: $confirmForget, titleVisibility: .visible) {
+                            Button("Forget all answers", role: .destructive) { model.forgetAlwaysAllow() }
+                            Button("Cancel", role: .cancel) {}
+                        } message: {
+                            Text("Clinqy will ask you again the next time it needs approval.")
+                        }
                 }
             }
             card {
@@ -486,104 +489,64 @@ struct DashboardContentView: View {
         }
     }
 
+    @State private var confirmForget = false
+
+    private var askingHint: String {
+        switch Autonomy.parse(model.autonomy) {
+        case .irreversible: return "Clinqy checks before purchases, bookings, messages, public posts and permanent deletion, unless you already requested the action."
+        case .plan: return "Review the plan before work begins. Clinqy still asks before spending money."
+        case .trusted: return "Clinqy can skip approval on the sites below and wherever you chose “Yes, always”."
+        }
+    }
+
     private var overviewPage: some View {
         VStack(alignment: .leading, spacing: 20) {
-            HStack(alignment: .top, spacing: 12) {
-                metric("Requests", value: "\(model.summary.requests)", note: model.range.rawValue)
-                metric("Input tokens", value: tokenText(model.summary.inputTokens), note: meterNote)
-                metric("Output tokens", value: tokenText(model.summary.outputTokens), note: meterNote)
-            }
-            limitCard
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: .top, spacing: 14) {
-                    providerCard.frame(maxWidth: .infinity)
-                    shortcutCard.frame(maxWidth: .infinity)
-                }.frame(minWidth: 660)
-                VStack(spacing: 14) { providerCard; shortcutCard }
-            }
-            providerBreakdown
-            statusText
+            WorkspaceLaunchView(open: launch, agents: { select(.agents) }, setup: setup)
+            DashboardActivity(mode: .metrics)
+            DashboardActivity(mode: .overviewList, showHistory: { select(.agents) })
         }
     }
 
     private var usagePage: some View {
         VStack(alignment: .leading, spacing: 18) {
-            HStack(alignment: .top, spacing: 12) {
+            HStack {
+                Text("Model usage").font(.headline)
+                Spacer()
+                Picker("Usage period", selection: Binding(get: { model.range }, set: { model.changeRange($0) })) {
+                    ForEach(UsageRange.allCases) { Text($0.rawValue).tag($0) }
+                }.labelsHidden().frame(width: 180)
+            }
+            HStack(alignment: .top, spacing: 10) {
                 metric("Model requests", value: "\(model.summary.requests)", note: model.range.rawValue)
                 metric("Input tokens", value: tokenText(model.summary.inputTokens), note: meterNote)
                 metric("Output tokens", value: tokenText(model.summary.outputTokens), note: meterNote)
             }
-            usageTrend
-            limitCard
+            UsageTrend(summary: model.summary)
             providerBreakdown
-            statusText
+            limitCard
         }
-    }
-
-    private var usageTrend: some View {
-        card {
-            Text("Daily token usage · last 14 active days").font(.system(size: 14, weight: .semibold))
-            if model.summary.meteredRequests == 0 {
-                Text("Daily token totals appear for providers that report usage.")
-                    .font(.system(size: 11)).foregroundStyle(muted)
-            } else {
-                let days = Array(model.summary.days.suffix(14))
-                let maximum = max(1, days.map { $0.inputTokens + $0.outputTokens }.max() ?? 0)
-                HStack(alignment: .bottom, spacing: 7) {
-                    ForEach(days) { day in
-                        VStack(spacing: 6) {
-                            Spacer(minLength: 0)
-                            RoundedRectangle(cornerRadius: 4)
-                                .fill(blue.opacity(0.85))
-                                .frame(height: chartVisible || reduceMotion ? max(3, CGFloat(day.inputTokens + day.outputTokens) / CGFloat(maximum) * 76) : 3)
-                                .animation(reduceMotion ? nil : .easeOut(duration: 0.35), value: chartVisible)
-                                .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: day.inputTokens + day.outputTokens)
-                            Text(String(day.day.suffix(5)))
-                                .font(Brand.mono(10)).foregroundStyle(muted)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 100)
-                    }
-                }
-            }
-        }
-        .onAppear { chartVisible = true }
-        .onDisappear { chartVisible = false }
     }
 
     private var providerPage: some View {
         VStack(alignment: .leading, spacing: 14) {
             card {
                 HStack {
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text("Active provider").font(.system(size: 15, weight: .semibold))
-                        Text(model.modelName).font(.system(size: 12, design: .monospaced)).foregroundStyle(muted)
+                    VStack(alignment: .leading, spacing: 7) {
+                        Text("Provider for new tasks").font(.headline)
+                        Label(model.currentProvider.displayName, systemImage: "cpu").foregroundStyle(Brand.blue)
                     }
                     Spacer()
-                    if model.providerManaged { Text("Managed by environment").font(.system(size: 11)).foregroundStyle(muted) }
+                    if model.providerManaged {
+                        Text("Managed by environment").font(.callout).foregroundStyle(muted)
+                    }
+                    Button("Configure") { model.setupProvider(model.currentProvider) }.brand()
+                        .accessibilityLabel("Configure " + model.currentProvider.displayName)
                 }
-                Divider().overlay(Brand.line)
-                ForEach(model.providers, id: \.rawValue) { provider in
-                    let configured = model.configuredProviders?.contains(provider)
-                    HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(provider.displayName).font(.system(size: 13, weight: .medium))
-                            Text(configured == nil ? "Checking configuration…" : configured == true ? providerSubtitle(provider) : "Set up credentials or install this provider first")
-                                .font(.system(size: 11)).foregroundStyle(muted)
-                        }
-                        Spacer()
-                        if provider.rawValue == model.selectedProvider {
-                            Text("In use").font(.system(size: 11, weight: .semibold)).foregroundStyle(blue)
-                        } else if configured == true && !model.providerManaged {
-                            Button("Use") { model.chooseProvider(provider.rawValue) }.brand()
-                        } else if configured == false {
-                            Button("Set up") { model.setupProvider() }.brand()
-                        }
-                    }.padding(.vertical, 8)
-                }
-                Divider().overlay(Brand.line)
                 VStack(alignment: .leading, spacing: 9) {
-                    Text("Model for Clinqy").font(.system(size: 13, weight: .semibold))
+                    if model.configuredProviders?.contains(model.currentProvider) == false {
+                        Label("Setup required · " + providerSubtitle(model.currentProvider, configured: false),
+                              systemImage: "exclamationmark.circle").font(.callout).foregroundStyle(.orange)
+                    }
                     if model.usesModelTiers {
                         Picker("Model", selection: $model.modelChoice) {
                             Text(tierLabel("Fast", "haiku")).tag("haiku")
@@ -620,16 +583,71 @@ struct DashboardContentView: View {
                     }
                 }
             }
+            card {
+                HStack {
+                    Text("Choose a provider").font(.system(size: 15, weight: .semibold))
+                    Spacer()
+                    Button(model.configuredProviders == nil ? "Checking…" : "Recheck logins") {
+                        model.refreshProviderStatus(force: true)
+                    }.brand().disabled(model.configuredProviders == nil)
+                }
+                ForEach(model.providers.sorted { $0.isCLI && !$1.isCLI }, id: \.rawValue) { provider in
+                    Divider()
+                    providerRow(provider)
+                }
+            }
+            Label("Terminal clients use their own sign-in. API keys can incur separate charges. Automatic selection can use a configured API key when a terminal client is unavailable.", systemImage: "info.circle")
+                .font(.callout).foregroundStyle(muted).fixedSize(horizontal: false, vertical: true)
             if model.providerManaged {
                 Text("The active provider is set by the environment or launch arguments, so Clinqy can't change it here.")
                     .font(.system(size: 11)).foregroundStyle(muted)
             }
-            statusText
         }
+    }
+
+    private func providerRow(_ provider: Provider) -> some View {
+        let configured = model.configuredProviders?.contains(provider)
+        let active = provider == model.currentProvider
+        return HStack(spacing: 12) {
+            Image(systemName: provider.isCLI ? "terminal" : provider == .ollama ? "desktopcomputer" : "key")
+                .frame(width: 20).foregroundStyle(active ? blue : muted)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(provider.displayName).font(.system(size: 13, weight: .medium))
+                Text(configured == nil ? "Checking configuration…" : providerSubtitle(provider, configured: configured == true))
+                    .font(.system(size: 12)).foregroundStyle(muted)
+                    .lineLimit(2).truncationMode(.middle)
+            }
+            Spacer()
+            if active && configured == true {
+                Label("In use", systemImage: "checkmark.circle.fill").font(.callout.weight(.medium)).foregroundStyle(blue)
+            } else if configured == true && !model.providerManaged {
+                Button("Use") { model.chooseProvider(provider.rawValue) }.brand()
+                    .accessibilityLabel("Use " + provider.displayName)
+            } else if configured == false && (!model.providerManaged || active) {
+                Button("Set up") { model.setupProvider(provider) }.brand()
+                    .accessibilityLabel("Set up " + provider.displayName)
+            }
+        }.frame(minHeight: 34)
     }
 
     private var shortcutsPage: some View {
         VStack(alignment: .leading, spacing: 14) {
+            card {
+                HStack {
+                    Text("Keyboard shortcuts").font(.headline)
+                    Spacer()
+                    Button("Try the command bar") {
+                        guard !Safety.screenLocked, Voice.shared.draftOwner == nil,
+                              let app = NSApp.delegate as? AppDelegate else { return }
+                        app.togglePanel()
+                    }.dashboardLink()
+                }
+                shortcutHint("Open the command bar", model.savedSummonKey)
+                shortcutHint("Push to talk", model.savedTalkKey)
+                shortcutHint("Send from the companion", "Return")
+                shortcutHint("Start a new line", "Shift Return")
+                shortcutHint("Dismiss the panel", "Esc")
+            }
             card {
                 Text("Summon Clinqy").font(.system(size: 15, weight: .semibold))
                 if model.shortcutsManaged {
@@ -641,25 +659,24 @@ struct DashboardContentView: View {
                 Text("Push to talk").font(.system(size: 15, weight: .semibold))
                 Text("Clinqy listens only while you hold this shortcut.").font(.system(size: 11)).foregroundStyle(muted)
                 shortcutRow(value: model.displayedTalkKey, talk: true) { model.captureShortcut(talk: true) }
-                if !model.talkKey.isEmpty {
+                if !model.talkKey.isEmpty && !model.shortcutsManaged {
                     Button("Use the current summon shortcut for hold-to-talk") { model.resetTalkShortcut() }
                         .buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(blue)
                 }
                 HStack {
                     Spacer()
                     Button("Save shortcuts") { model.saveShortcuts() }.brand(primary: true)
+                        .disabled(model.shortcutsManaged || !model.shortcutsChangedByUser)
                 }
             }
-            card {
-                Text("Current bindings").font(.system(size: 14, weight: .semibold))
-                HStack {
-                    Text("Summon"); Spacer(); keycap(model.summonKey)
-                }
-                HStack {
-                    Text("Hold to talk"); Spacer(); keycap(model.displayedTalkKey)
-                }
-            }
-            statusText
+        }
+    }
+
+    private func shortcutHint(_ label: String, _ value: String) -> some View {
+        HStack {
+            Text(label)
+            Spacer()
+            keycap(value)
         }
     }
 
@@ -668,7 +685,7 @@ struct DashboardContentView: View {
             HStack(alignment: .firstTextBaseline) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Monthly usage warnings").font(.system(size: 15, weight: .semibold))
-                    Text("Request totals are local; tokens are provider-reported · warnings never block use").font(.system(size: 11)).foregroundStyle(muted)
+                    Text("Local request counts and provider-reported tokens. Warnings never block use.").font(.system(size: 11)).foregroundStyle(muted)
                 }
                 Spacer()
                 if let value = limitProgress {
@@ -706,24 +723,6 @@ struct DashboardContentView: View {
         }
     }
 
-    private var providerCard: some View {
-        card {
-            Text("AI provider").font(.system(size: 14, weight: .semibold))
-            Text(model.currentProvider.displayName).font(Brand.mono(17, .medium))
-            Text(model.modelName).font(.system(size: 11, design: .monospaced)).foregroundStyle(muted)
-            Button("Manage provider") { model.page = "AI & Model" }.buttonStyle(.plain).foregroundStyle(blue)
-        }
-    }
-
-    private var shortcutCard: some View {
-        card {
-            Text("Shortcuts").font(.system(size: 14, weight: .semibold))
-            HStack { Text("Summon"); Spacer(); keycap(model.summonKey) }
-            HStack { Text("Hold to talk"); Spacer(); keycap(model.displayedTalkKey) }
-            Button("Customize shortcuts") { model.page = "Shortcuts" }.buttonStyle(.plain).foregroundStyle(blue)
-        }
-    }
-
     private var providerBreakdown: some View {
         card {
             HStack {
@@ -739,8 +738,9 @@ struct DashboardContentView: View {
                     HStack {
                         Text(providerName(provider.provider)).font(.system(size: 12, weight: .medium))
                         Spacer()
-                        Text("\(provider.requests) requests").font(.system(size: 11, design: .monospaced)).foregroundStyle(muted)
-                        Text(provider.meteredRequests == 0 ? "— tokens" : "\(format(provider.inputTokens + provider.outputTokens)) tokens")
+                        Text(provider.requests == 1 ? "1 request" : "\(provider.requests) requests")
+                            .font(.system(size: 11, design: .monospaced)).foregroundStyle(muted)
+                        Text(provider.meteredRequests == 0 ? "Tokens unavailable" : "\(format(provider.inputTokens + provider.outputTokens)) tokens")
                             .font(.system(size: 11, design: .monospaced)).foregroundStyle(muted)
                     }.padding(.vertical, 5)
                 }
@@ -748,27 +748,21 @@ struct DashboardContentView: View {
         }
     }
 
-    private var statusText: some View {
-        Group {
-            if !model.status.isEmpty { Text(model.status).font(.system(size: 11)).foregroundStyle(muted)
-                    .id(model.status).transition(.opacity) }
-        }.frame(maxWidth: .infinity, alignment: .leading)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: model.status)
-    }
-
     private var meterNote: String {
         if model.summary.requests == 0 { return "No requests yet" }
+        if model.summary.meteredRequests == 0 { return "Not reported by provider" }
         return model.summary.meteredRequests == model.summary.requests ? "Provider-reported" : "Some providers don't report tokens"
     }
 
     private var limitProgress: Int? {
         guard let limit = Int(model.tokenLimit), limit > 0 else { return nil }
-        return min(100, (model.monthlySummary.inputTokens + model.monthlySummary.outputTokens) * 100 / limit)
+        return Int(min(100, (Double(model.monthlySummary.inputTokens) + Double(model.monthlySummary.outputTokens)) * 100 / Double(limit)))
     }
 
     private func metric(_ title: String, value: String, note: String) -> some View {
         VStack(alignment: .leading, spacing: 9) {
             Text(value).font(Brand.mono(23, .semibold))
+                .lineLimit(1).minimumScaleFactor(0.65)
                 .monospacedDigit()
                 .contentTransition(.numericText())
                 .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: value)
@@ -781,8 +775,8 @@ struct DashboardContentView: View {
     }
 
     private func card<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 13, content: content)
-            .padding(18).frame(maxWidth: .infinity, alignment: .leading)
+        VStack(alignment: .leading, spacing: 11, content: content)
+            .padding(16).frame(maxWidth: .infinity, alignment: .leading)
             .background(surface, in: RoundedRectangle(cornerRadius: 8))
             .overlay(RoundedRectangle(cornerRadius: 8).stroke(Brand.line, lineWidth: 1))
     }
@@ -814,6 +808,8 @@ struct DashboardContentView: View {
             keycap(value.isEmpty ? "Press to record" : value)
             Spacer()
             Button("Record") { action() }.brand()
+                .disabled(model.shortcutsManaged)
+                .accessibilityLabel(talk ? "Record push-to-talk shortcut" : "Record summon shortcut")
         }
     }
 
@@ -840,8 +836,13 @@ struct DashboardContentView: View {
         let id = model.currentProvider.model(alias)
         return id.isEmpty || id.lowercased() == alias ? "\(word) · \(alias.capitalized)" : "\(word) · \(id)"
     }
-    private func providerSubtitle(_ provider: Provider) -> String {
+    private func providerSubtitle(_ provider: Provider, configured: Bool) -> String {
+        if !configured {
+            if provider.isCLI { return provider.login.rawValue }
+            return provider == .compatible ? "Add a server address" : "Add an API key"
+        }
         let model = provider.model(Brain.defaultModel(for: provider))
-        return model.isEmpty ? "Ready · provider chooses its model" : "Ready · \(model)"
+        let state = provider.isCLI ? provider.login.rawValue : "Configured"
+        return state + " · " + (model.isEmpty ? "Provider default" : model)
     }
 }

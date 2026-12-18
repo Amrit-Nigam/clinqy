@@ -12,8 +12,8 @@
 <h1>Local workflow workspace</h1>
 <p>All submission, review, attachment, and download controls here are disposable local fixtures.</p>
 <label>Project name<input id="project"></label>
-<label for="draft">Draft editor</label><div id="draft" contenteditable="true" role="textbox" aria-multiline="true">Replace this draft</div>
-<label for="other">Other editor</label><div id="other" contenteditable="true" role="textbox">Leave this editor alone</div>
+<label id="draft-label">Draft editor</label><div id="draft" aria-labelledby="draft-label" contenteditable="true" role="textbox" aria-multiline="true">Replace this draft</div>
+<label id="other-label">Other editor</label><div id="other" aria-labelledby="other-label" contenteditable="true" role="textbox">Leave this editor alone</div>
 <label>Reviewer<input id="reviewer" role="combobox" aria-autocomplete="list" aria-controls="suggestions" aria-expanded="false" autocomplete="off"></label>
 <div id="suggestions" role="listbox" aria-label="Reviewer suggestions" hidden></div><p id="selected">No reviewer selected</p>
 <h2>Checklist panel</h2><div id="checklist" role="region" aria-label="Checklist panel" tabindex="0"></div>

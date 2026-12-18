@@ -9,10 +9,11 @@ enum BackgroundPolicy {
         let kind = (action["do"] as? String ?? "").lowercased()
         let webID = (action["id"] as? String)?.lowercased().hasPrefix("w") == true
         switch kind {
-        case "parallel_browser": return .api
+        case "parallel_browser", "connections", "connection_tools", "connection_call": return .api
         case "tab" where allowTabDiscovery && (action["op"] as? String ?? "list").lowercased() == "list":
             return .browser // Explicit existing-tab requests may discover URLs before creating a task page.
         case "open_url": return .browser
+        case "annotate", "point", "mark": return .attention("Drawing annotations requires the target in the foreground so the user can see them.")
         case "open_app":
             let name = (action["name"] as? String ?? "").lowercased()
             if ["chrome", "google chrome", "arc", "brave", "brave browser", "edge", "microsoft edge", "browser"].contains(name) { return .browser }
@@ -112,13 +113,39 @@ enum BackgroundPolicy {
         return CGPoint(x: px, y: py)
     }
 
-    /// A background coordinate click may use a screenshot only of the same tab, document, viewport size and scroll.
-    static func screenshotStillCurrent(shotTab: Int?, shotDocument: String?, shotViewport: CGSize, shotScrollY: Double,
-                                       pageTab: Int?, pageDocument: String?, pageViewport: CGSize, pageScrollY: Double) -> Bool {
-        guard let shotTab, shotTab == pageTab else { return false }
-        if let shotDocument, let pageDocument, shotDocument != pageDocument { return false }
-        return abs(shotViewport.width - pageViewport.width) < 1 && abs(shotViewport.height - pageViewport.height) < 1
-            && abs(shotScrollY - pageScrollY) < 1
+    struct BrowserObservation: Equatable {
+        let connection: ObjectIdentifier
+        let tab: Int
+        let document: String
+        let snapshot: String
+        let viewport: CGSize
+        let scrollY: Double
+
+        init?(connection: ObjectIdentifier, tab: Int?, document: String?, snapshot: String?, viewport: CGSize, scrollY: Double) {
+            guard let tab, let document, !document.isEmpty, let snapshot, !snapshot.isEmpty,
+                  viewport.width.isFinite, viewport.width > 0, viewport.height.isFinite, viewport.height > 0,
+                  scrollY.isFinite else { return nil }
+            self.connection = connection
+            self.tab = tab
+            self.document = document
+            self.snapshot = snapshot
+            self.viewport = viewport
+            self.scrollY = scrollY
+        }
+    }
+
+    struct BrowserScreenshot {
+        let observation: BrowserObservation
+        let image: CGSize
+    }
+
+    /// Pixels authorize at most one attempt on the original observation before any other action has run.
+    static func consumeScreenshotPoint(_ screenshot: inout BrowserScreenshot?, on observation: BrowserObservation?, actionsSinceSnapshot: Int,
+                                       x: Double, y: Double) -> CGPoint? {
+        let captured = screenshot
+        screenshot = nil
+        guard actionsSinceSnapshot == 0, let captured, captured.observation == observation else { return nil }
+        return viewportPoint(x: x, y: y, image: captured.image, viewport: captured.observation.viewport)
     }
 
     static let secondaryActionDenylist: Set<String> = ["AXPress", "AXCancel", "AXRaise"]
@@ -417,8 +444,23 @@ enum OwnedTabRecovery {
 /// answer saying it couldn't reach/open/access something is an inability, not a result. Structured state decides
 /// eligibility; the wording only distinguishes "couldn't" from a legitimate read-only answer.
 enum InabilityFinishPolicy {
+    /// An empty task tab is normal before the first navigation. Only retry a
+    /// planning turn, never an attempted navigation or a delivered action.
+    static func requestsNavigation(_ request: String) -> Bool {
+        let current = request.components(separatedBy: "\n\nPrevious Telegram task").first ?? request
+        guard current.range(of: #"(?i)\b(?:do not|don['’]?t|never|without|avoid|must not)\s+(?:open|visit|navigat|go)"#,
+                            options: .regularExpression) == nil else { return false }
+        return current.range(of: #"(?i)\b(?:open|visit|navigate to|go to)\s+https?://[^\s]+"#,
+                             options: .regularExpression) != nil
+    }
+
+    static func reportsMissingTab(_ answer: String) -> Bool {
+        answer.range(of: #"(?i)\b(?:(?:task|browser) tab (?:is |was )?(?:unavailable|missing|not available|not open)|no (?:owned |active )?(?:task|browser) tab\b)"#,
+                     options: .regularExpression) != nil
+    }
+
     static func indicatesInability(_ answer: String) -> Bool {
-        answer.range(of: #"(?i)\b(couldn['’]?t|could not|can['’]?t|cannot|can not|unable to|was unable to|wasn['’]?t able to|failed to|not able to)\s+(reach|access|connect|open|load|get to|use|find|start|control|read|see)\b"#,
+        reportsMissingTab(answer) || answer.range(of: #"(?i)\b(couldn['’]?t|could not|can['’]?t|cannot|can not|unable to|was unable to|wasn['’]?t able to|failed to|not able to)\s+(reach|access|connect|open|load|get to|use|find|start|control|read|see)\b"#,
                      options: .regularExpression) != nil
             || answer.range(of: #"(?i)\b(no current window|extension (is )?(not connected|unavailable|disconnected)|not connected to (the )?(browser|extension))\b"#,
                             options: .regularExpression) != nil

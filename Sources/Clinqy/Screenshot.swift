@@ -16,6 +16,16 @@ enum Screenshot {
         var imageSize: CGSize { geometry.imageSize }
         var base64: String { data.base64EncodedString() }
         var pointScale: CGSize { geometry.pointScale }
+
+        /// Retain the original pixels through a new AX scan of their pinned window.
+        func permitsPinnedRefresh(from observed: NativeWindowObservation?, to current: NativeWindowObservation,
+                                  pinnedWindow: CGWindowID) -> Bool {
+            let sameWindow = window.windowID == pinnedWindow && current.windowID == pinnedWindow
+                && window.identity == current.identity && CFEqual(window.element, current.element)
+            return geometry.permitsPinnedRefresh(frame: current.frame, originalObservation: window.id == observed?.id,
+                                                 samePinnedWindow: sameWindow, sameContent: window.contentRevision == current.contentRevision)
+        }
+
         func screenPoint(x: Double, y: Double) -> CGPoint? {
             guard window.staleness(includeContent: true) == nil else { return nil }
             return geometry.screenPoint(x: x, y: y)
@@ -25,11 +35,20 @@ enum Screenshot {
         /// leave AX untouched; checking a fresh patch prevents clicking old screenshot coordinates in that case.
         func validatedScreenPoint(x: Double, y: Double) async -> CGPoint? {
             guard let point = screenPoint(x: x, y: y),
-                  let fresh = await Screenshot.currentImage(window: window, width: rawImage.width, height: rawImage.height),
-                  let oldPatch = Screenshot.targetPatch(rawImage, x: x / imageSize.width, y: y / imageSize.height),
-                  let newPatch = Screenshot.targetPatch(fresh, x: x / imageSize.width, y: y / imageSize.height),
-                  ObservationGeometry.visuallyMatches(oldPatch, newPatch), window.staleness(includeContent: true) == nil else { return nil }
+                  await matchesScreenshotPoints([CGPoint(x: x, y: y)]) else { return nil }
             return point
+        }
+
+        /// Compare every requested pixel neighbourhood against one new image of the same window.
+        func matchesScreenshotPoints(_ points: [CGPoint]) async -> Bool {
+            guard let fresh = await Screenshot.currentImage(window: window, width: rawImage.width, height: rawImage.height),
+                  window.staleness(includeContent: true) == nil else { return false }
+            return points.allSatisfy { point in
+                let x = point.x / imageSize.width, y = point.y / imageSize.height
+                guard let oldPatch = Screenshot.targetPatch(rawImage, x: x, y: y),
+                      let newPatch = Screenshot.targetPatch(fresh, x: x, y: y) else { return false }
+                return ObservationGeometry.visuallyMatches(oldPatch, newPatch)
+            }
         }
     }
     /// Debug-only image cache. Action targeting must use Capture, never these diagnostic values.
@@ -47,7 +66,7 @@ enum Screenshot {
 
     /// Why a capture produced no image, so a caller can tell a missing permission from a stale window.
     enum CaptureError: Error, Equatable {
-        case noObservation, staleWindow, provenanceMismatch, permissionMissing, windowUnavailable, geometryMismatch
+        case playbackPaused, noObservation, staleWindow, provenanceMismatch, permissionMissing, windowUnavailable, geometryMismatch
         case captureFailed, allBlack, encodingFailed
 
         var hint: String {
@@ -55,6 +74,7 @@ enum Screenshot {
             case .noObservation: return "No observed native window to capture; look again."
             case .staleWindow: return "The window changed since it was observed; look again."
             case .provenanceMismatch: return "The element list belongs to a different observation than the window; look again."
+            case .playbackPaused: return PlaybackMode.hint
             case .permissionMissing: return "Screen Recording permission is missing, so no screenshot can be taken."
             case .windowUnavailable: return "The exact window is unavailable to the screen recorder; restore it or use a supported capture route."
             case .geometryMismatch: return "The window's frame and the screen recorder disagree; look again."
@@ -121,7 +141,7 @@ enum Screenshot {
     static func rawImage(window snapshot: NativeWindowObservation, width: Int, height: Int) async -> CGImage? {
         guard !Task.isCancelled, snapshot.staleness(includeContent: true) == nil else { return nil }
         guard let image = await uncheckedImage(window: snapshot, width: width, height: height),
-              !Task.isCancelled, snapshot.staleness(includeContent: true) == nil else { return nil }
+              !PlaybackMode.enabled, !Task.isCancelled, snapshot.staleness(includeContent: true) == nil else { return nil }
         return image
     }
 
@@ -129,7 +149,7 @@ enum Screenshot {
     /// Primary: WindowServer backing-store capture (15–45 ms, covered windows and other Spaces). Fallback:
     /// ScreenCaptureKit (90–155 ms) with its shareable-content inventory reused for about a second.
     private static func uncheckedImage(window snapshot: NativeWindowObservation, width: Int, height: Int) async -> CGImage? {
-        guard CGPreflightScreenCaptureAccess(), width > 0, height > 0, width <= 8192, height <= 8192 else { return nil }
+        guard !PlaybackMode.enabled, CGPreflightScreenCaptureAccess(), width > 0, height > 0, width <= 8192, height <= 8192 else { return nil }
         if let image = SkyLight.capture(snapshot) {
             // A background run pins the window's visible state while it is still uncovered (Chromium/Electron
             // otherwise stop rendering once the user covers it). Restored at run end by Hand.endRun.
@@ -141,8 +161,8 @@ enum Screenshot {
             context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
             if let scaled = context.makeImage() { return scaled }
         }
-        guard !Task.isCancelled, let window = await ShareableWindows.shared.window(pid: snapshot.pid, id: snapshot.windowID),
-              ObservationGeometry(frame: snapshot.frame, imageSize: CGSize(width: 1, height: 1)).matches(window.frame) else { return nil }
+        guard !PlaybackMode.enabled, !Task.isCancelled, let window = await ShareableWindows.shared.window(pid: snapshot.pid, id: snapshot.windowID),
+              !PlaybackMode.enabled, ObservationGeometry(frame: snapshot.frame, imageSize: CGSize(width: 1, height: 1)).matches(window.frame) else { return nil }
         let config = SCStreamConfiguration()
         config.width = width; config.height = height; config.showsCursor = false
         return try? await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(desktopIndependentWindow: window), configuration: config)
@@ -161,7 +181,7 @@ enum Screenshot {
                 content?.windows.first { $0.owningApplication?.processID == pid && $0.windowID == id }
             }
             if Date().timeIntervalSince(fetchedAt) < Self.lifetime, let hit = find(content) { return hit }
-            guard let fresh = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false) else { return nil }
+            guard !PlaybackMode.enabled, let fresh = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false) else { return nil }
             content = fresh
             fetchedAt = Date()
             return find(fresh)
@@ -208,6 +228,7 @@ enum Screenshot {
     static func captureResult(app: NSRunningApplication, window snapshot: NativeWindowObservation?, elements: [UIElementInfo],
                               circled: Annotation? = nil, detail: Detail = .standard) async -> Result<Capture, CaptureError> {
         lastBlank = nil
+        guard !PlaybackMode.enabled else { return .failure(.playbackPaused) }
         guard let snapshot, snapshot.pid == app.processIdentifier else { return .failure(.noObservation) }
         guard snapshot.staleness(includeContent: true) == nil else { return .failure(.staleWindow) }
         guard elements.allSatisfy({ $0.observationID == snapshot.id && $0.windowID == snapshot.windowID }) else { return .failure(.provenanceMismatch) }
@@ -220,6 +241,7 @@ enum Screenshot {
         // (below) instead of four times; an image of a window that changed meanwhile is still rejected.
         guard let image = await uncheckedImage(window: snapshot, width: max(1, Int(targetFrame.width * scale)),
                                                height: max(1, Int(targetFrame.height * scale))) else { return .failure(.captureFailed) }
+        guard !PlaybackMode.enabled else { return .failure(.playbackPaused) }
         guard !Task.isCancelled else { return .failure(.staleWindow) }
         // A flat image whose provenance is valid is still the window's real content (a blank page, a loading
         // screen), so it is kept with a notice. Only all-black, the signature of withheld frames, is refused.
@@ -342,11 +364,12 @@ enum Screenshot {
     /// it's this app's and covers the point; otherwise takes a fresh capture. Returns the file, if written.
     @discardableResult
     static func saveClickTrace(app: NSRunningApplication, point: CGPoint, step: Int, runID: String) async -> URL? {
+        guard !PlaybackMode.enabled else { return nil }
         var image = lastImage, frame = lastWindowFrame
         if image == nil || lastPID != app.processIdentifier || frame.map({ !$0.contains(point) }) ?? true {
             guard let snapshot = NativeWindowObservation.capture(app), CGPreflightScreenCaptureAccess(),
                   let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true),
-                  let window = content.windows.first(where: { $0.owningApplication?.processID == snapshot.pid && $0.windowID == snapshot.windowID })
+                  !PlaybackMode.enabled, let window = content.windows.first(where: { $0.owningApplication?.processID == snapshot.pid && $0.windowID == snapshot.windowID })
             else { return nil }
             let config = SCStreamConfiguration()
             let scale = min(1, maxSide / max(window.frame.width, window.frame.height))
@@ -357,7 +380,7 @@ enum Screenshot {
                                                                 configuration: config)
             frame = window.frame
         }
-        guard let image, let frame, frame.width > 0, frame.height > 0 else { return nil }
+        guard !PlaybackMode.enabled, let image, let frame, frame.width > 0, frame.height > 0 else { return nil }
         return await Task.detached(priority: .utility) { () -> URL? in
             let width = image.width, height = image.height
             guard let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,

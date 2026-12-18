@@ -15,6 +15,8 @@ enum MCPServer {
     For direct control without an inner model, start clinqy_observe with the user's task. It returns a session,
     single-use observation and screenshot. Call clinqy_act, clinqy_wait or clinqy_verify with both tokens;
     observe again after every action. Never repeat input after a timeout; inspect and verify instead.
+    For browser typing with clinqy_act, include the intended field's label along with its current w-id.
+    Clinqy checks the label against the observation before sending input.
     Finish with clinqy_release complete=true only after verifying the final goal. complete=false stops.
     Direct control is one controller bound to the tab or window it first observed (background input when possible, foreground otherwise); \
     pass app (exact name or bundle id) and/or tab (tab id or URL substring) on the initial clinqy_observe to bind an explicit target \
@@ -30,8 +32,8 @@ enum MCPServer {
                          "openWorldHint": !readOnly]]
     }
 
-    static let directActionSchema: [String: Any] = ["type": "object", "additionalProperties": false,
-        "properties": [
+    private static func directActionSchema(includeBrowserTypeLabel: Bool) -> [String: Any] {
+        var properties: [String: [String: Any]] = [
             "do": ["type": "string", "enum": ControlProtocol.actions.sorted()],
             "id": ["type": "string"], "to_id": ["type": "string"],
             "x": ["type": "number", "minimum": 0], "y": ["type": "number", "minimum": 0],
@@ -40,7 +42,13 @@ enum MCPServer {
             "url": ["type": "string"], "path": ["type": "string"], "contains": ["type": "string"],
             "value": ["type": "string"], "submit": ["type": "boolean"], "dir": ["type": "string", "enum": ["up", "down"]],
             "for": ["type": "string"], "gone": ["type": "boolean"], "seconds": ["type": "number", "minimum": 0, "maximum": 15]
-        ]]
+        ]
+        if includeBrowserTypeLabel {
+            properties["label"] = ["type": "string",
+                                   "description": "Optional for type with a browser w-id. The intended field label from the observation, or an empty string for an unnamed field. Limited to 400 UTF-8 bytes."]
+        }
+        return ["type": "object", "additionalProperties": false, "properties": properties]
+    }
 
     static let tools: [[String: Any]] = [
         tool("clinqy_run", "Do a task on the Mac",
@@ -68,11 +76,11 @@ enum MCPServer {
              readOnly: true),
         tool("clinqy_act", "Perform one precise action",
              "One action through Clinqy's existing target validation and approval path. Requires a fresh single-use observation. Returns delivery/status separately; unverified input must be checked before further mutation. Observe after each call, including errors; never automatically replay a timeout.",
-             ["session": ["type": "string"], "observation": ["type": "string"], "action": directActionSchema],
+             ["session": ["type": "string"], "observation": ["type": "string"], "action": directActionSchema(includeBrowserTypeLabel: true)],
              required: ["session", "observation", "action"], readOnly: false),
         tool("clinqy_verify", "Verify the task result",
              "Check current text, exact URL, field value/id or a modified saved file (optional contains). Resolves uncertain input only with independent postcondition evidence. Requires session, observation and condition.",
-             ["session": ["type": "string"], "observation": ["type": "string"], "condition": directActionSchema],
+             ["session": ["type": "string"], "observation": ["type": "string"], "condition": directActionSchema(includeBrowserTypeLabel: false)],
              required: ["session", "observation", "condition"], readOnly: true),
         tool("clinqy_wait", "Wait for visible text",
              "Wait up to 15 seconds for text to appear or disappear. This does not verify a pending side effect. Requires a fresh observation; observe again afterward.",
@@ -206,21 +214,23 @@ enum MCPServer {
 
     /// The app, not this relay process (both are the same binary).
     private static var appRunning: Bool {
-        NSRunningApplication.runningApplications(withBundleIdentifier: "com.amritnigam.clinqy")
-            .contains { $0.processIdentifier != getpid() && !$0.isTerminated }
+        DesktopLaunch.running != nil
     }
 
     private static func ensureApp() async -> Bool {
+        guard DesktopLaunch.relayIssue == nil else { return false }
         if appRunning { return true }
-        shell("/usr/bin/open", ["-g", "-b", "com.amritnigam.clinqy"])
+        guard !DesktopLaunch.isPreview else { return false }
+        shell("/usr/bin/open", DesktopLaunch.openArguments())
         for _ in 0..<20 where !appRunning { try? await Task.sleep(for: .milliseconds(250)) }
         try? await Task.sleep(for: .seconds(2))   // let it register its URL handler and start the bridge
-        return appRunning
+        return appRunning && DesktopLaunch.relayIssue == nil
     }
 
     /// Opens clinqy://<host>?… with the CLI token, in the background (like `open -g`), so focus stays where it is.
     @discardableResult
     static func openLink(_ host: String, _ query: [String: String]) -> Bool {
+        guard DesktopLaunch.relayIssue == nil else { return false }
         let token = (try? String(contentsOf: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/clinqy/cli-token"),
                                  encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         // Encode everything but unreserved characters: "&", "=", "+" and "#" in a task must stay part of it.
@@ -228,7 +238,7 @@ enum MCPServer {
         let enc = { (s: String) in s.addingPercentEncoding(withAllowedCharacters: safe) ?? "" }
         let q = (query.sorted { $0.key < $1.key } + [("token", token)]).map { "\(enc($0.0))=\(enc($0.1))" }.joined(separator: "&")
         guard let url = URL(string: "clinqy://\(host)?\(q)") else { return false }
-        return shell("/usr/bin/open", ["-g", url.absoluteString]) == 0
+        return shell("/usr/bin/open", DesktopLaunch.openArguments(url: url)) == 0
     }
 
     @discardableResult
@@ -244,7 +254,7 @@ enum MCPServer {
     }
 
     static func run(_ task: String, dry: Bool, background: Bool = false, timeout: Double, receipt: String = UUID().uuidString) async -> [String: Any] {
-        guard await ensureApp() else { return text("Clinqy couldn't start. Build/install the app first.", isError: true) }
+        guard await ensureApp() else { return text(DesktopLaunch.relayIssue ?? "Clinqy couldn't start. Build/install the app first.", isError: true) }
         let requestedMode = await MainActor.run { var text = task; return Background.choice(&text) }
         let useBackground = requestedMode ?? (background || (!dry && BrowserTaskRouting.isBrowserTask(task)))
         guard let file = RunReceipt.url(receipt),
@@ -269,7 +279,7 @@ enum MCPServer {
     /// must be inspected, not resent. The app claims each unique request before execution.
     static func control(_ arguments: [String: Any]) async -> [String: Any] {
         if let why = ControlProtocol.validateRequest(arguments) { return text(why, isError: true) }
-        guard await ensureApp() else { return text("Clinqy couldn't start. Build/install the updated app first.", isError: true) }
+        guard await ensureApp() else { return text(DesktopLaunch.relayIssue ?? "Clinqy couldn't start. Build/install the updated app first.", isError: true) }
         if let result = await controlOverSocket(arguments) { return result }
         let id = UUID().uuidString
         let dir = support.appendingPathComponent("cli", isDirectory: true)

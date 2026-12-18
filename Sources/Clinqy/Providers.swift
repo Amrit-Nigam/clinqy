@@ -2,7 +2,7 @@ import Foundation
 
 /// Which model service answers: a coding CLI you're already logged into (Claude Code, the default; Antigravity CLI / agy;
 /// Codex) or a provider's HTTP API with your own key. Set PROVIDER in ~/.config/clinqy/env (`Clinqy model <name>`); with
-/// none set, the first of Claude Code (logged in), Codex, agy, Claude Code, then an API key that this Mac has.
+/// none set, prefer signed-in CLIs, followed by agy, then an available API key.
 enum Provider: String, CaseIterable {
     case claudeCLI = "claude-cli", agyCLI = "agy-cli", codexCLI = "codex-cli"
     case anthropic, openai, gemini, openrouter, ollama, compatible = "openai-compatible"
@@ -23,23 +23,24 @@ enum Provider: String, CaseIterable {
 
     var isConfigured: Bool {
         switch self {
-        case .claudeCLI: return AgySession.claudePath != nil && Self.isClaudeLoggedIn
-        case .agyCLI, .codexCLI: return cliPath != nil
+        case .claudeCLI, .agyCLI, .codexCLI: return login.ready
         case .anthropic, .openai, .gemini, .openrouter: return key != nil
-        case .ollama, .compatible: return true
+        case .ollama: return true
+        case .compatible: return configuredBaseURL != nil
         }
     }
 
     static var isManagedByEnvironment: Bool {
         let env = ProcessInfo.processInfo.environment
         return env["PROVIDER"] != nil || env["USE_AGY"] != nil ||
-            CommandLine.arguments.contains(where: { ["--agy", "--agy-cli", "--claude", "--claude-cli"].contains($0) })
+            CommandLine.arguments.contains(where: { ["--agy", "--agy-cli", "--claude", "--claude-cli", "--codex", "--codex-cli"].contains($0) })
     }
 
     /// Flag switch: set via --agy command line flag, USE_AGY=1/true, or PROVIDER=agy-cli.
     static var useAgy: Bool {
         if CommandLine.arguments.contains("--agy") || CommandLine.arguments.contains("--agy-cli") { return true }
         if CommandLine.arguments.contains("--claude") || CommandLine.arguments.contains("--claude-cli") { return false }
+        if ProcessInfo.processInfo.environment["PROVIDER"] != nil { return false }
         if let val = Config.value("USE_AGY")?.lowercased() {
             return ["1", "true", "yes", "on"].contains(val)
         }
@@ -49,58 +50,102 @@ enum Provider: String, CaseIterable {
         return false
     }
 
+    enum Login: String {
+        case missing = "Not installed"
+        case checking = "Checking login…"
+        case signedOut = "Sign in required"
+        case signedIn = "Signed in"
+        case cliKey = "CLI API key"
+        case unknown = "Login unverified"
+        case installed = "Installed"
+
+        var ready: Bool { self == .signedIn || self == .cliKey || self == .installed }
+    }
+
+    /// Ask the installed client for status. Clinqy never opens its credential files or Keychain items.
+    /// Only the result is cached, keyed by executable. Concurrent UI reads share one in-flight probe.
     private final class LoginCache: @unchecked Sendable {
-        let lock = NSLock()
-        var value = UserDefaults.standard.bool(forKey: "claudeLoginAvailable")
-        var checked = Date.distantPast
-        var refreshing = false
-        func read() -> Bool {
-            lock.lock()
-            let result = value
-            let refresh = !refreshing && Date().timeIntervalSince(checked) > 60
-            if refresh { refreshing = true }
-            lock.unlock()
-            if refresh {
-                DispatchQueue.global(qos: .utility).async {
-                    let available = Self.probe()
-                    self.lock.lock(); self.value = available; self.checked = Date(); self.refreshing = false; self.lock.unlock()
-                    UserDefaults.standard.set(available, forKey: "claudeLoginAvailable")
+        private let lock = NSLock()
+        private var path = ""
+        private var value = Login.checking
+        private var checked = Date.distantPast
+        private var pending: DispatchGroup?
+
+        func read(_ provider: Provider, path executable: String, force: Bool = false) -> (Login, DispatchGroup?) {
+            lock.withLock {
+                if executable != path {
+                    path = executable
+                    value = .checking
+                    pending = nil
                 }
+                if let pending { return (value, pending) }
+                guard force || value == .checking || Date().timeIntervalSince(checked) > 60 else { return (value, nil) }
+                let group = DispatchGroup()
+                group.enter()
+                pending = group
+                Task.detached(priority: .utility) {
+                    defer { group.leave() }
+                    let args = provider == .claudeCLI
+                        ? ["--setting-sources", "", "auth", "status", "--json"] : ["login", "status"]
+                    let result = await ProcessRunner.run(executable, args, timeout: 5, outputLimit: 4096,
+                                                        environment: CLIEnvironment.child(for: executable))
+                    let login = provider.loginResult(status: result.status, output: result.output)
+                    self.lock.withLock {
+                        guard self.pending === group else { return }
+                        self.value = login
+                        self.checked = Date()
+                        self.pending = nil
+                    }
+                }
+                return (value, group)
             }
-            return result
-        }
-        private static func probe() -> Bool {
-            #if os(macOS)
-            // No credential bytes leave this process or enter logs/preferences.
-            let process = Process(), output = Pipe()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/security")
-            process.arguments = ["find-generic-password", "-s", "Claude Code-credentials", "-w"]
-            process.standardOutput = output; process.standardError = FileHandle.nullDevice
-            do {
-                try process.run()
-                let deadline = DispatchWorkItem { if process.isRunning { process.terminate() } }
-                DispatchQueue.global().asyncAfter(deadline: .now() + 3, execute: deadline)
-                defer { deadline.cancel() }
-                let data = output.fileHandleForReading.readDataToEndOfFile()
-                process.waitUntilExit()
-                guard process.terminationStatus == 0,
-                      let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      let oauth = object["claudeAiOauth"] as? [String: Any],
-                      let token = oauth["accessToken"] as? String else { return false }
-                return !token.isEmpty
-            } catch { return false }
-            #else
-            return true
-            #endif
         }
     }
-    private static let loginCache = LoginCache()
-    /// UI and startup never wait on a Keychain subprocess. A short-lived cached availability check refreshes off-main.
-    static var isClaudeLoggedIn: Bool { loginCache.read() }
 
-    static var current: Provider {
+    func loginResult(status: Int32, output: String) -> Login {
+        guard status == 0 || status == 1 else { return .unknown }
+        if self == .claudeCLI {
+            guard let object = try? JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any],
+                  let loggedIn = object["loggedIn"] as? Bool else { return .unknown }
+            guard loggedIn else { return .signedOut }
+            guard status == 0 else { return .unknown }
+            return object["authMethod"] as? String == "api_key" ? .cliKey : .signedIn
+        }
+        if output.localizedCaseInsensitiveContains("not logged in") { return .signedOut }
+        guard status == 0 else { return .unknown }
+        return output.localizedCaseInsensitiveContains("API key") ? .cliKey : .signedIn
+    }
+
+    private static let logins: [Provider: LoginCache] = [.claudeCLI: LoginCache(), .codexCLI: LoginCache()]
+
+    var login: Login {
+        guard let path = cliPath else { return .missing }
+        return Self.logins[self]?.read(self, path: path).0 ?? .installed
+    }
+
+    /// Use only off the UI thread or from a standalone setup command. Both probes run in parallel.
+    static func refreshLogins(force: Bool = false) {
+        let checks = logins.compactMap { provider, cache -> DispatchGroup? in
+            guard let path = provider.cliPath else { return nil }
+            return cache.read(provider, path: path, force: force).1
+        }
+        let deadline = DispatchTime.now() + 6
+        for group in checks { _ = group.wait(timeout: deadline) }
+    }
+
+    static func refreshLoginsAsync(force: Bool = false) async {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                refreshLogins(force: force)
+                continuation.resume()
+            }
+        }
+    }
+
+    private static var selected: Provider? {
         if CommandLine.arguments.contains("--agy") || CommandLine.arguments.contains("--agy-cli") { return .agyCLI }
         if CommandLine.arguments.contains("--claude") || CommandLine.arguments.contains("--claude-cli") { return .claudeCLI }
+        if CommandLine.arguments.contains("--codex") || CommandLine.arguments.contains("--codex-cli") { return .codexCLI }
         if useAgy { return .agyCLI }
         if let raw = Config.value("PROVIDER")?.lowercased() {
             switch raw {
@@ -113,27 +158,44 @@ enum Provider: String, CaseIterable {
             default: if let p = Provider(rawValue: raw) { return p }
             }
         }
-        // Nothing chosen ("auto"): what this Mac has, in the same order as on Windows: Claude Code, Codex, agy, then a key.
-        if ClaudeSession.claudePath != nil && isClaudeLoggedIn { return .claudeCLI }
-        if Provider.codexCLI.cliPath != nil { return .codexCLI }
-        if AgySession.agyPath != nil { return .agyCLI }
-        if ClaudeSession.claudePath != nil { return .claudeCLI }
-        return [.anthropic, .openai, .gemini, .openrouter].first { $0.key != nil } ?? .claudeCLI
+        return nil
     }
 
-    /// The CLI's executable, for the CLI providers (AGY_PATH / CLAUDE_PATH / CODEX_PATH, else the usual install spots).
+    static var resolvingAutomaticChoice: Bool {
+        selected == nil && (Provider.claudeCLI.login == .checking || Provider.codexCLI.login == .checking)
+    }
+
+    static var current: Provider {
+        if let selected { return selected }
+        let claude = Provider.claudeCLI.login
+        let codex = Provider.codexCLI.login
+        if claude.ready { return .claudeCLI }
+        if codex.ready { return .codexCLI }
+        // Don't route a first request to a paid HTTP API while local account checks are pending.
+        if claude == .checking { return .claudeCLI }
+        if codex == .checking { return .codexCLI }
+        if AgySession.agyPath != nil { return .agyCLI }
+        if let api = [Provider.anthropic, .openai, .gemini, .openrouter].first(where: { $0.key != nil }) { return api }
+        return claude == .missing && codex != .missing ? .codexCLI : .claudeCLI
+    }
+
     var cliPath: String? {
-        let name: String
         switch self {
         case .agyCLI: return AgySession.agyPath
         case .claudeCLI: return AgySession.claudePath
-        case .codexCLI: name = "codex"
+        case .codexCLI: return CLIEnvironment.resolve("codex", explicit: Config.value("CODEX_PATH"))
         default: return nil
         }
-        if let explicit = Config.value(name.uppercased() + "_PATH") { return explicit }
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        return ["\(home)/.local/bin/\(name)", "/opt/homebrew/bin/\(name)", "/usr/local/bin/\(name)", "\(home)/.npm-global/bin/\(name)", "\(home)/.bun/bin/\(name)"]
-            .first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    var modelSetting: String {
+        switch self {
+        case .ollama, .compatible: return "LOCAL_MODEL"
+        case .codexCLI: return "CODEX_MODEL"
+        case .agyCLI: return "AGY_MODEL"
+        case .claudeCLI: return "CLAUDE_MODEL"
+        default: return rawValue.uppercased() + "_MODEL"
+        }
     }
 
     var isCLI: Bool { self == .agyCLI || self == .claudeCLI || self == .codexCLI }
@@ -146,7 +208,7 @@ enum Provider: String, CaseIterable {
         case .openai: names = ["OPENAI_API_KEY"]
         case .gemini: names = ["GEMINI_API_KEY", "GOOGLE_API_KEY"]
         case .openrouter: names = ["OPENROUTER_API_KEY"]
-        case .compatible: names = ["OPENAI_COMPATIBLE_API_KEY", "OPENAI_API_KEY"]
+        case .compatible: names = ["OPENAI_COMPATIBLE_API_KEY"]
         }
         return names.lazy.compactMap { Config.value($0) }.first { !$0.isEmpty }
     }
@@ -188,8 +250,27 @@ enum Provider: String, CaseIterable {
         }
     }
 
+    var baseURLSetting: String {
+        switch self {
+        case .compatible: return "OPENAI_COMPATIBLE_BASE_URL"
+        case .ollama: return "OLLAMA_BASE_URL"
+        default: return "OPENAI_BASE_URL"
+        }
+    }
+
+    var configuredBaseURL: String? {
+        if let value = Config.value(baseURLSetting), !value.isEmpty { return value }
+        // A legacy override from the shell applies only to the active local endpoint.
+        let selected = Config.value("PROVIDER")?.lowercased()
+        if (self == .ollama && selected == "ollama") ||
+            (self == .compatible && ["compatible", "custom", "openai-compatible"].contains(selected ?? "")) {
+            return Config.value("OPENAI_BASE_URL")
+        }
+        return nil
+    }
+
     var baseURL: String {
-        let explicit = Config.value("OPENAI_BASE_URL").map { $0.hasSuffix("/") ? String($0.dropLast()) : $0 }
+        let explicit = configuredBaseURL.map { $0.hasSuffix("/") ? String($0.dropLast()) : $0 }
         switch self {
         case .openai: return explicit ?? "https://api.openai.com/v1"
         case .openrouter: return "https://openrouter.ai/api/v1"
@@ -219,6 +300,8 @@ final class APIChat: @unchecked Sendable {
     private let codexServer: CodexAppServer?
     /// CODEX_TRANSPORT was set, so a failing app-server is reported rather than swapped for exec.
     private let transportExplicit: Bool
+    /// Text-only features cannot use exec: a read-only process could still read other files.
+    private let requiresToolIsolation: Bool
     /// Starts the app-server thread with the full rules as soon as the session exists (Brain keeps one warm), so the
     /// first turn finds Codex already holding the context instead of paying ~2 s of launch, checks and thread setup.
     /// Startup only: no inference, so a failure here can still fall back to exec without repeating a turn.
@@ -232,9 +315,11 @@ final class APIChat: @unchecked Sendable {
     private var outputTokenLimit = 8_192
     private var compactControlSystem = false
 
-    init(provider: Provider, system: String, model: String, effort: String? = nil) throws {
+    init(provider: Provider, system: String, model: String, effort: String? = nil, requiresToolIsolation: Bool = false) throws {
+        self.requiresToolIsolation = requiresToolIsolation
         let key = provider.key
-        if provider.isCLI, provider.cliPath == nil {
+        let executable = provider.cliPath
+        if provider.isCLI, executable == nil {
             let pathEnv = provider == .codexCLI ? "CODEX_PATH" : provider == .agyCLI ? "AGY_PATH" : "CLAUDE_PATH"
             throw AgySession.BrainError.failed("\(provider.rawValue): not found. Install it, or set \(pathEnv) in ~/.config/clinqy/env")
         }
@@ -259,14 +344,22 @@ final class APIChat: @unchecked Sendable {
         if provider == .codexCLI, !["exec", "app-server"].contains(transport) {
             throw AgySession.BrainError.failed("CODEX_TRANSPORT must be exec or app-server")
         }
+        if requiresToolIsolation && provider == .codexCLI && transport != "app-server" {
+            throw AgySession.BrainError.failed("Text-only answers require Codex app-server. Set CODEX_TRANSPORT=app-server or choose another provider.")
+        }
         self.transport = provider == .codexCLI ? transport : "http"
-        codexServer = provider == .codexCLI && transport == "app-server"
-            ? CodexAppServer(executable: provider.cliPath!, system: system, model: provider.model(model),
-                             effort: ModelRoute.codexEffort(requestedEffort)) : nil
+        if provider == .codexCLI, transport == "app-server", let executable {
+            codexServer = CodexAppServer(executable: executable, system: system, model: provider.model(model),
+                                         effort: ModelRoute.codexEffort(requestedEffort))
+        } else {
+            codexServer = nil
+        }
         if let codexServer { codexPrimed = Task { try await codexServer.validateConfiguration() } }
         let route = self.route
         DispatchQueue.main.async { Agent.writeLog(route.summary) }
     }
+
+    var effectiveTransport: String { lock.withLock { transport } }
 
     /// The session's effective configuration (see ModelRoute): requested vs resolved vs sent.
     var route: ModelRoute {
@@ -279,7 +372,8 @@ final class APIChat: @unchecked Sendable {
         }
         let images: String
         let tools: String
-        switch (provider, lock.withLock { transport }) {
+        let transport = effectiveTransport
+        switch (provider, transport) {
         case (.codexCLI, "app-server"):
             images = "per-turn (the thread keeps earlier turns; each screenshot is sent once)"
             tools = "none (environments empty, features/MCP/web search verified disabled)"
@@ -361,15 +455,17 @@ final class APIChat: @unchecked Sendable {
                     // the transport wasn't chosen explicitly, falling back to exec here can't repeat a turn.
                     do {
                         try await primed.value
-                    } catch where !transportExplicit && !(error is CancellationError) {
+                    } catch where !requiresToolIsolation && !transportExplicit && !(error is CancellationError) {
                         let reason = error.localizedDescription
                         lock.withLock { transport = "exec" }
                         DispatchQueue.main.async { Agent.writeLog("codex app-server unavailable (\(reason)); using exec for this session") }
                         return try await runCLI(history)
+                    } catch where requiresToolIsolation && !(error is CancellationError) {
+                        throw AgySession.BrainError.failed("Couldn’t verify Codex tool restrictions. No request was sent. Check Codex app-server or change providers.")
                     }
                 }
                 // Only new input goes to the persistent thread. Never auto-fallback/replay a failed turn.
-                let reply = try await codexServer.send(latest.text, image: latest.image)
+                let reply = try await codexServer.send(latest.text, image: latest.image, partial: partial)
                 UsageStore.record(provider: provider, model: model)
                 return reply
             }
@@ -581,6 +677,9 @@ final class APIChat: @unchecked Sendable {
     /// Explicit compatibility transport for CLIs without the model-only app-server protocol.
     /// Each turn runs once with the conversation so far; failed app-server turns never enter this path.
     private func runCLI(_ history: [Turn]) async throws -> String {
+        guard !requiresToolIsolation else {
+            throw AgySession.BrainError.failed("Text-only mode can’t use Codex exec.")
+        }
         guard let path = provider.cliPath else { throw ClaudeSession.BrainError.notInstalled }
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("clinqy-\(provider.rawValue)-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -606,7 +705,8 @@ final class APIChat: @unchecked Sendable {
         // A fixed shell wrapper feeds stdin without putting a long/private transcript in process arguments.
         // exec preserves ProcessRunner's group leader, so cancellation/deadlines terminate CLI descendants too.
         let command = ["-c", "prompt_file=$1; shift; exec \"$@\" < \"$prompt_file\"", "clinqy-model", promptURL.path, path] + args
-        let output = await ProcessRunner.run("/bin/sh", command, timeout: 120, outputLimit: 4_000_000, directory: dir)
+        let output = await ProcessRunner.run("/bin/sh", command, timeout: 120, outputLimit: 4_000_000, directory: dir,
+                                             environment: CLIEnvironment.child(for: path))
         try Task.checkCancellation()
         guard output.status == 0 else { throw ClaudeSession.BrainError.failed("\(provider.rawValue) exited \(output.status): \(output.output.suffix(400))") }
         if let size = try? lastURL.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 4_000_000 {

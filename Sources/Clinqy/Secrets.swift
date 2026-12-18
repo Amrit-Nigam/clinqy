@@ -4,6 +4,8 @@ import Foundation
 /// in a config file): masked before anything is written to the log, History or the replay cache.
 enum Secrets {
     private static let patterns: [NSRegularExpression] = [
+        #"\b(ya29\.)[A-Za-z0-9._~-]{16,}"#,              // Google access tokens
+        #"\b(ntn_|secret_)[A-Za-z0-9_-]{20,}"#,         // Notion integration secrets
         #"\b(gh[pousr]_)[A-Za-z0-9]{20,}"#,              // GitHub tokens
         #"\b(github_pat_)[A-Za-z0-9_]{20,}"#,
         #"\b(sk-(?:ant-|proj-)?)[A-Za-z0-9_\-]{20,}"#,   // Anthropic / OpenAI keys

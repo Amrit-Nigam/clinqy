@@ -25,6 +25,10 @@ struct ObservationGeometry: Sendable {
         return abs(frame.minX - other.minX) <= tolerance && abs(frame.minY - other.minY) <= tolerance
             && abs(frame.width - other.width) <= tolerance && abs(frame.height - other.height) <= tolerance
     }
+
+    func permitsPinnedRefresh(frame: CGRect, originalObservation: Bool, samePinnedWindow: Bool, sameContent: Bool) -> Bool {
+        originalObservation && samePinnedWindow && sameContent && matches(frame)
+    }
     /// Whether any part of `frame` lies on an actual display. The bounding box of several monitors also covers
     /// the dead gaps between them, so visibility is decided display by display.
     static func intersectsAnyDisplay(_ frame: CGRect, displays: [CGRect]) -> Bool {

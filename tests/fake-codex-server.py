@@ -61,6 +61,7 @@ for line in sys.stdin:
         if scenario == "stop-reading":
             emit({"id": request["id"], "result": result})
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            log({"ready": "stop-reading"})
             time.sleep(60)
             continue
     elif method == "turn/start":
@@ -79,16 +80,29 @@ for line in sys.stdin:
             emit({"id": request["id"], "result": {"turn": {"id": turn_id, "status": "completed"}}})
             continue
         emit({"id": request["id"], "result": {"turn": {"id": turn_id, "status": "inProgress"}}})
-        if scenario == "wait":
+        if scenario in ("wait", "wait-cancel"):
             continue
         if scenario == "tool":
             emit({"id": 900, "method": "item/commandExecution/requestApproval", "params": {"threadId": "thread-1", "turnId": turn_id}})
             continue
-        if scenario == "tool-item":
+        if scenario in ("tool-item", "subagent-item"):
+            kind = "subAgentActivity" if scenario == "subagent-item" else "commandExecution"
             event("item/started", {"threadId": "thread-1", "turnId": turn_id,
-                                   "item": {"type": "commandExecution", "id": "tool-1"}})
+                                   "item": {"type": kind, "id": "tool-1"}})
             continue
         event("turn/started", {"threadId": "thread-1", "turn": {"id": turn_id}})
+        if scenario == "commentary-only":
+            event("item/completed", {"threadId": "thread-1", "turnId": turn_id,
+                                     "item": {"id": "note", "type": "agentMessage", "text": "Example only", "phase": "commentary"}})
+            event("turn/completed", {"threadId": "thread-1", "turn": {"id": turn_id, "status": "completed"}})
+            continue
+        if scenario == "stream":
+            event("item/started", {"threadId":"thread-1", "turnId":turn_id,
+                                   "item":{"type":"agentMessage","id":"note","phase":"commentary"}})
+            event("item/agentMessage/delta", {"threadId":"thread-1", "turnId":turn_id,
+                                              "itemId":"note", "delta":"Do not show commentary"})
+            event("item/started", {"threadId":"thread-1", "turnId":turn_id,
+                                   "item":{"type":"agentMessage","id":"message","phase":"final_answer"}})
         event("item/agentMessage/delta", {"threadId": "wrong-thread", "turnId": turn_id,
                                            "itemId": "bogus", "delta": "WRONG"})
         event("item/agentMessage/delta", {"threadId": "thread-1", "turnId": "old-turn",

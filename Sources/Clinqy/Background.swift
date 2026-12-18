@@ -1,9 +1,7 @@
 import AppKit
 
-/// Background tasks use supported direct tools and owned browser tabs only. Native app
-/// input, shared clipboard use and arbitrary scripts require attention and an explicit foreground switch.
-/// This type also retains experimental native-window bookkeeping; those mechanisms are not a guarantee that
-/// arbitrary native apps can run without focus. Local work requires an awake Mac and a running Clinqy process.
+/// Background tasks use supported direct tools, owned browser tabs, and pinned native windows.
+/// Actions outside the available route require attention. Local work requires an awake Mac and a running Clinqy process.
 @MainActor
 enum Background {
     final class State {
@@ -16,6 +14,7 @@ enum Background {
         var usesExtension = true
         var browserOverride: String?
         var nativeWindowID: CGWindowID?
+        var cleanupGate: Task<Data?, Never>?
     }
     private static let primaryState = State()
     private static var state: State { TaskExecution.current?.service(State.self, make: State.init) ?? primaryState }
@@ -95,8 +94,9 @@ enum Background {
 
     static func chooseBrowser(_ name: String?) { state.browserOverride = name }
 
-    static func begin(_ on: Bool) {
-        usesExtension = extensionPreferred
+    static func begin(_ on: Bool, useExistingBrowserProfile: Bool = false) {
+        usesExtension = ExecutionMode.usesBrowserExtension(extensionPreferred: extensionPreferred,
+                                                           useExistingBrowserProfile: on && useExistingBrowserProfile)
         if on {
             BrowserBridge.shared.beginBackgroundRun()
             if !usesExtension { ChromeWorker.shared.runStarted() }
@@ -112,23 +112,17 @@ enum Background {
 
     /// A final capture of the run's own tab that the tab's release waits for (bounded), so the completion message
     /// isn't captured from a tab already closed or frozen.
-    private static var cleanupGate: Task<Data?, Never>?
-    static func holdCleanup(until capture: Task<Data?, Never>) { cleanupGate = capture }
+    static func holdCleanup(until capture: Task<Data?, Never>) { state.cleanupGate = capture }
     /// Waits for the gate, at most `seconds`.
     static func wait(for gate: Task<Data?, Never>?, seconds: Double = 8) async {
         guard let gate else { return }
-        await withTaskGroup(of: Void.self) { group in
-            group.addTask { _ = await gate.value }
-            group.addTask { try? await Task.sleep(for: .seconds(seconds)) }
-            await group.next()
-            group.cancelAll()
-        }
+        _ = await CompletionPhoto.capture(timeout: seconds) { await gate.value }
     }
 
     static func end() {
         if active, app != nil || tab != nil { last = (tab, app) }
-        let gate = cleanupGate
-        cleanupGate = nil
+        let gate = state.cleanupGate
+        state.cleanupGate = nil
         if active {
             lastRun = Date()
             if usesExtension {
