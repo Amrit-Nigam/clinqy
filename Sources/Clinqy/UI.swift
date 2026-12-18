@@ -84,13 +84,10 @@ final class IslandPanel: NSPanel {
 
     override var canBecomeKey: Bool { false }
 
-    var chatNotchFrame: () -> NSRect? = { nil }
-
-    func reposition() {
+    private func reposition() {
         if let screen = NSScreen.main {
             let f = screen.visibleFrame
-            let notch = chatNotchFrame().flatMap { screen.frame.intersects($0) ? $0 : nil }
-            let top = min(f.maxY, notch?.minY ?? f.maxY)
+            let top = f.maxY
             setFrameOrigin(NSPoint(x: f.midX - frame.width / 2, y: top - frame.height - 6))
         }
     }

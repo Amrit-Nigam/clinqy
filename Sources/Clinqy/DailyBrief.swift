@@ -29,7 +29,6 @@ enum DailyBrief {
         var calendars = Set<String>()
         var lists = Set<String>()
         var hour = 8
-        var showAtNotch = true
         var enabled: Bool { !calendars.isEmpty || !lists.isEmpty }
     }
 

@@ -107,7 +107,6 @@ final class DailyBriefCenter: ObservableObject {
     private var inactive = false
     private var hidden = [String: Date]()
     private var lastAttempt: Date?
-    var notchCount: Int { settings.showAtNotch ? ideas.count : 0 }
 
     func start() {
         guard !started else { return }

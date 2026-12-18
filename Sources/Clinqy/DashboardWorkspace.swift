@@ -152,7 +152,7 @@ struct DashboardSettings: View {
         case .automatic:
             return "When macOS reports video playback, Clinqy hides overlays and pauses Mac screenshots and Live sharing. Overlays return 12 seconds after playback stops."
         case .on:
-            return "Mac screenshots and Live window sharing are paused. The cursor companion, floating face and notch stay hidden."
+            return "Mac screenshots and Live window sharing are paused. The cursor companion and floating face stay hidden."
         case .off:
             return "Video playback won’t pause screenshots or hide overlays."
         }

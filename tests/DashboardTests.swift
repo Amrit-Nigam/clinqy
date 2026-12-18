@@ -23,7 +23,6 @@ struct DashboardTests {
         // A nil window ensures the test can never read the desktop, even if the gate regresses.
         let defaults = UserDefaults.standard
         defaults.set(true, forKey: CompanionCenter.floatingKey)
-        defaults.set(false, forKey: "hideChatNotch")
         PlaybackMode.setEnabled(true)
         precondition(PlaybackMode.enabled && !LiveWindow.canShare && AgentScreen.ensure() == nil)
         let result = await Screenshot.captureResult(app: .current, window: nil, elements: [])
@@ -40,7 +39,6 @@ struct DashboardTests {
         buddy.dismiss()
         PlaybackMode.setEnabled(false)
         precondition(!PlaybackMode.enabled && defaults.bool(forKey: CompanionCenter.floatingKey))
-        precondition(!defaults.bool(forKey: "hideChatNotch"))
         let resumed = await Screenshot.captureResult(app: .current, window: nil, elements: [])
         guard case .failure(.noObservation) = resumed else { fatalError("Expected normal window validation") }
         print("PASS playback pause and resume, native screenshots, Live sharing and hidden companion windows")

@@ -77,16 +77,16 @@ While a task runs, Clinqy uses an IOKit `PreventUserIdleSystemSleep` assertion t
 
 Mac releases use `MAC_VERSION` as the version source. `./make-dmg.sh` builds `dist/Clinqy.dmg` and a portable SHA-256 file; `./scripts/verify-mac-release.sh` checks the signed bundle and bundled extension. After committing and pushing release sources, maintainers run `./scripts/stage-mac-release.sh` on the signing Mac to upload a draft using the existing certificate. Merging into `main` runs Mac checks; only a successful main-branch check can publish a staged draft whose Mac sources match the merged commit. Windows stays the repository's latest release. The website, README and setup prompt use a stable Mac download endpoint that selects published Mac releases, so drafts and merge-time publishing do not break download links. No signing private key is uploaded to CI. Windows download buttons and setup commands resolve the latest published `windows-v` ZIP and installer independently; the site displays each platform’s published version. On Windows 0.3.1+, `clinqy update` upgrades in place. Windows 0.3.0 and older should reinstall the latest ZIP, keeping their data.
 
-## Menu bar companion in the Mac preview
+## Menu bar companion on Mac
 
-Open a local [preview build](#build--run) and choose **Open preview**. It uses your existing chats and settings. If enabled, Telegram and scheduled tasks can start. Click the eyes to open Clinqy. Right-click for the classic menu. The pin puts a draggable face on the desktop. Right-click the floating face to hide it.
+Click the eyes in the menu bar to open Clinqy. Right-click for the classic menu. The pin puts a draggable face on the desktop. Right-click the floating face to hide it.
 
 - **Ask** opens a new chat for a text reply. **Task** can change apps and files. Check the provider and mode before pressing Return. Use Shift-Return for a new line. Choose **Chats** with text in the composer to move it to a new chat for review without sending.
 - **Plan a Japan trip** fills in a task for you to review. Sending it asks the agent to create a note. **Explore a codebase** reads a local JavaScript or TypeScript folder with a `package.json`. It checks scripts, a likely entry file and nearby imports without running the project or sending files to a model.
 - The panel shows up to four open tasks. Use **Tasks** for the full list and recovery. Pause, take over, hand back or stop a task when those controls are available. A separate red stop button appears during foreground control.
 - The shield opens permissions setup. Follow the guide in System Settings. If Clinqy is missing, use **Show in Finder** or drag the app into a pane that accepts it. macOS requires you to approve access.
 
-Local previews enable the eyes by default. Set `CLINQY_COMPANION=0` at launch for the classic menu, or `CLINQY_COMPANION=1` to opt in on a regular build. To keep the eyes enabled across launches, run `defaults write com.amritnigam.clinqy clinqy.companion.enabled -bool true` with Clinqy closed. The environment setting takes precedence. For a local check with isolated fixture data and no model requests, run `bash tests/companion-center.sh` on an unlocked Mac. Add `--menu` to briefly open both panel sizes and check their placement. Append an output directory to keep the three rendered screenshots.
+The menu bar buddy is enabled by default. Set `CLINQY_COMPANION=0` at launch for the classic menu or `CLINQY_COMPANION=1` to override an old preference. For a local check with isolated fixture data and no model requests, run `bash tests/companion-center.sh` on an unlocked Mac. Add `--menu` to briefly open both panel sizes and check their placement. Append an output directory to keep the three rendered screenshots.
 
 ## Dashboard and playback mode
 
@@ -96,7 +96,7 @@ Press **⌘K** to find items across the workspace. In **Agents**, use **⌘F** t
 
 **Usage** shows daily requests for up to 14 active days in the selected period. Select a bar to read its total. When all requests in the period have token data, you can switch the chart to tokens.
 
-Right-click the eyes and choose **Playback Mode**, or use **Dashboard → Settings → Playback mode**. **Automatic** listens for macOS video playback signals about once a second. It hides the cursor companion, floating face and notch, ends Live window sharing and pauses Mac screenshots, Read from Screen and background screen previews. It also prevents new virtual displays. After about 12 seconds without a playback signal, Clinqy restores the previous overlay preferences. Start Live sharing again manually when needed.
+Right-click the eyes and choose **Playback Mode**, or use **Dashboard → Settings → Playback mode**. **Automatic** listens for macOS video playback signals about once a second. It hides the cursor companion and floating face, ends Live window sharing and pauses Mac screenshots, Read from Screen and background screen previews. It also prevents new virtual displays. After about 12 seconds without a playback signal, Clinqy restores the previous overlay preferences. Start Live sharing again manually when needed.
 
 Detection uses display sleep requests and, on supported Macs, the audio output activity flag for the Prime Video and TV apps. It reads no page titles, URLs, screen pixels or audio samples. Any player that sends a recognized signal can trigger it, including a video in another tab. Some players send no signal or keep it active while paused. Choose **Always On** before pressing Play if a player requires it, or **Off** to disable detection and resume screen tools. The choice persists across launches. An existing manual pause stays on after upgrading until you choose Automatic.
 
@@ -121,7 +121,7 @@ Live displays local dispatch time or first reply latency. In ordinary run timing
 
 ## Chats and agents on Mac
 
-Open **Clinqy → Chats & Agents…** or hover under the camera cutout and click **Workspace**. On displays without a cutout, the compact control sits below the menu bar. Turn it off with **Clinqy → Preferences → Interactive Notch**. The usual ⌃⌥ command bar remains available.
+Click the eyes in the menu bar to open the buddy. Choose **Chats** for the full workspace or **Tasks** to review progress. The usual ⌃⌥ command bar remains available.
 
 From **Dashboard → Overview**, open Today, Chats, Talk or local examples. **On launch** selects the first window after setup. The default is Dashboard. Choose **Menu bar only** for a quiet launch. Reopening Clinqy from Finder still brings up Dashboard with that setting.
 
@@ -129,7 +129,7 @@ From **Dashboard → Overview**, open Today, Chats, Talk or local examples. **On
 
 Choose **Plan my day…** to combine items from the Daily brief, due Saved reminders, upcoming schedules and draft excerpts. Choose items and put them in your preferred order. **Copy checklist** works locally. **Open Ask draft** opens a fresh chat with the selected items for review. If an item changes before export, Clinqy asks you to review the list again.
 
-In **Today → Daily brief → Set up**, choose individual calendars and reminder lists and a local start hour. This feature is off by default. macOS asks for full access to the selected service. The brief only reads events and reminders. It checks for overlapping timed events, the next meeting, a free block between 9 am and 6 pm and incomplete reminders due today or in the previous seven days. All-day events and events marked free or declined are excluded. The notch can show a count without titles. Snooze an idea for an hour, hide it for the day, or open a suggested request in a new chat. Check the draft before sending. Calendar and reminder data only goes to a model if you send that draft. Turn off the brief in **Sources**. To revoke system access, use System Settings → Privacy & Security.
+In **Today → Daily brief → Set up**, choose individual calendars and reminder lists and a local start hour. This feature is off by default. macOS asks for full access to the selected service. The brief only reads events and reminders. It checks for overlapping timed events, the next meeting, a free block between 9 am and 6 pm and incomplete reminders due today or in the previous seven days. All-day events and events marked free or declined are excluded. Snooze an idea for an hour, hide it for the day, or open a suggested request in a new chat. Check the draft before sending. Calendar and reminder data only goes to a model if you send that draft. Turn off the brief in **Sources**. To revoke system access, use System Settings → Privacy & Security.
 
 **Saved** (⌘3, `/saved`, or the bookmark in Today) keeps personal text copies on this Mac. Type `/note some text` in the command bar for a local editor, or right-click a chat message and choose **Save for later**. Search, pin, edit or mark a copy done. Open it in a fresh Ask or Draft chat as a quote and add your own request. Nothing goes to a model until you send. Clearing a chat leaves saved copies intact.
 
@@ -139,10 +139,10 @@ Choose **Remind me** in the local note editor for a follow-up. Due and overdue n
 
 **Agent notes** are separate. Click the note icon next to a chat name to review suggested notes or edit what’s included with future requests, including schedules. Suggestions require review and **Save notes**. **Clear messages** removes the transcript and pending suggestions from that chat. It leaves saved notes, documents, drafts and task history in place.
 
-Type `/notch` in the command bar or press ⌘J in the workspace to focus quick chat. If the notch is disabled, the workspace opens. Adding text after `/notch` creates a new unsent Ask draft. In the notch, click to type, change agent or mode, or dictate a draft. **Last reply** reveals an answer with copy and playback controls. Choose a follow-up to fill an empty draft for review. Hovering leaves draft text and the last reply hidden. Click the chevron or press Escape to collapse.
+Press ⌘J in the workspace to open the menu bar buddy. Use `/ask` followed by text to create an unsent draft.
 
 - **New agent** creates a named conversation with instructions, editable notes, a folder and a draft. Select an agent to continue its work, or type `@Scout: summarize the report` in the command bar for a uniquely named Scout. The agent uses recent conversation context and can recall older messages from its own chat. Common Mac settings, the user profile and personal facts are shared.
-- Drop local files into the chat or onto the notch. Click a file to preview it beside the conversation, or in place of the chat in a narrow window. Use **Chat options → Open agent folder** to see saved documents. The agent receives the folder as its default destination. Verified output files appear with its reply.
+- Drop local files into the chat. Click a file to preview it beside the conversation, or in place of the chat in a narrow window. Use **Chat options → Open agent folder** to see saved documents. The agent receives the folder as its default destination. Verified output files appear with its reply.
 - Chats default to background work. Select **Foreground** for on-screen guidance such as “Highlight the search field and draw an arrow to the filter button.” Reload the updated Clinqy extension for browser annotations. Labels follow visible page elements and supported native Accessibility targets. Screenshot-only marks clear when scrolling makes their positions unreliable.
 - A conversation owns one active task. Send a follow-up to steer that task, answer questions on its card, or stop it. Browser jobs can run concurrently in the existing pool. The Mac controller handles one native task at a time. Ask for a recurring task in a chat and manage it from **Clinqy → Schedules**. Its results return to that agent. Remove an agent’s schedules before archiving or deleting it. Interrupted tasks require review in **Tasks & Recovery**.
 - Search messages and attachment names with ⌘F. Move between matching messages with ⌘G and ⇧⌘G. **Save transcript…** in Chat options exports visible messages and attachment names without unsent drafts or agent settings. Right-click a conversation to pin, archive or mark it unread. The chat database lives in `~/Library/Application Support/Clinqy/Agents/chats.sqlite`. Chat tasks stay out of automatic Telegram mirroring and command-bar replay. Deleting a chat leaves documents, task recovery records and logs in place.
@@ -810,7 +810,7 @@ Sources/Clinqy/
   AXEngine.swift     Accessibility: element trees, focus, typing, key combos
   Hand.swift         human-paced actions: Dock/Spotlight, address bar, clicks, typing
   Buddy.swift        the companion cursor (CoreAnimation overlay per screen)
-  UI.swift           command bar, status island, result card, history, skills
+  UI.swift           command bar, classic-mode status island, result card, history, skills
   BrowserBridge.swift + extension/   page context and actions via the browser extension
   Reader.swift       documents (PDFKit/AppKit) and OCR (Vision)
   Scripting.swift    AppleScript dictionaries for scriptable apps

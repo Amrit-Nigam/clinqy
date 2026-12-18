@@ -64,7 +64,10 @@ import Foundation
         let previewText = WorkspaceMarkup.inertPreview("A **short** [answer](clinqy://example) [link](https://example.test)")
         check(String(previewText.characters) == "A short answer link" && previewText.runs.allSatisfy { $0.link == nil },
               "compact preview strips outbound links")
-        check(WorkspaceShortcut.parse("/notch Hello")?.shortcut == .notch, "notch shortcut is local")
+        check(!WorkspaceShortcut.allCases.contains { $0.command == "/notch" }, "retired shortcut stays out of the command picker")
+        check(WorkspaceShortcut.parse("/notch")?.shortcut == .chats, "old shortcut opens chats locally")
+        let oldDraft = WorkspaceShortcut.parse("/notch Hello")
+        check(oldDraft?.shortcut == .ask && oldDraft?.text == "Hello", "old shortcut text stays an unsent draft")
         let clean = ReplySpeech.prepare("**Report** [here](https://example.test/private)\n\u{60}\u{60}\u{60}skip this\u{60}\u{60}\u{60}", automatic: false)
         check(!clean.contains("private") && !clean.contains("skip this") && clean.contains("here"), "remove links and code from speech")
         check(!ReplySpeech.prepare("Your OTP is 123456", automatic: true).contains("123456"), "suppress sensitive speech")

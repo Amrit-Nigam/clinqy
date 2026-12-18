@@ -17,7 +17,7 @@ enum WorkspaceSearch {
         .today: ["daily brief", "plan my day", "calendar", "reminders", "unread"],
         .note: ["new note", "add reminder"],
         .saved: ["templates", "bookmarks", "saved reminders"],
-        .notch: ["quick chat"],
+        .chats: ["quick chat"],
         .schedule: ["recurring", "repeat", "routine", "automate"],
         .voice: ["read aloud", "captions", "dictation", "microphone", "vocabulary", "speech"],
         .talk: ["hands free", "conversation"],

@@ -1,7 +1,7 @@
 import Foundation
 
 enum WorkspaceShortcut: String, CaseIterable {
-    case ask, draft, draw, guide, snip, find, today, note, saved, chats, notch, schedule, voice, talk, live, connections, telegram
+    case ask, draft, draw, guide, snip, find, today, note, saved, chats, schedule, voice, talk, live, connections, telegram
     var command: String { "/" + rawValue }
     var title: String {
         switch self {
@@ -15,7 +15,6 @@ enum WorkspaceShortcut: String, CaseIterable {
         case .saved: return "Open saved notes"
         case .today: return "Review replies, tasks and schedules"
         case .chats: return "Open chats and agents"
-        case .notch: return "Focus the notch composer"
         case .schedule: return "Review a new schedule"
         case .live: return "Open the floating Live companion"
         case .talk: return "Talk without taking Mac actions"
@@ -36,7 +35,6 @@ enum WorkspaceShortcut: String, CaseIterable {
         case .saved: return "bookmark"
         case .today: return "sun.max"
         case .chats: return "bubble.left.and.bubble.right"
-        case .notch: return "menubar.rectangle"
         case .schedule: return "calendar"
         case .live: return "waveform.and.magnifyingglass"
         case .talk: return "waveform.circle"
@@ -57,8 +55,12 @@ enum WorkspaceShortcut: String, CaseIterable {
     static func parse(_ raw: String) -> (shortcut: Self, text: String)? {
         guard raw.hasPrefix("/") else { return nil }
         let parts = raw.split(maxSplits: 1, whereSeparator: \.isWhitespace)
-        guard let first = parts.first, let item = Self(rawValue: String(first.dropFirst()).lowercased()) else { return nil }
+        guard let first = parts.first else { return nil }
+        let name = String(first.dropFirst()).lowercased()
         let text = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        // Keep retired local commands out of model prompts.
+        if name == "notch" { return (text.isEmpty ? .chats : .ask, text) }
+        guard let item = Self(rawValue: name) else { return nil }
         return (item, text)
     }
 }

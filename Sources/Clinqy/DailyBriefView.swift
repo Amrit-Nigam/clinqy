@@ -146,7 +146,6 @@ private struct BriefSettingsView: View {
             Picker("Show daily from", selection: $draft.hour) {
                 ForEach(0..<24, id: \.self) { hour in Text(hourLabel(hour)).tag(hour) }
             }.fixedSize()
-            Toggle("Show the number of suggestions in the notch", isOn: $draft.showAtNotch)
             if let issue { Text(issue).font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
             HStack {
                 if center.settings.enabled {

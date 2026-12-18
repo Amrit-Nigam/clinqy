@@ -13,7 +13,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var companionEnabled: Bool {
         ProcessInfo.processInfo.environment["CLINQY_COMPANION"].map { $0 == "1" }
             ?? (UserDefaults.standard.object(forKey: "clinqy.companion.enabled") as? Bool)
-            ?? Self.localPreview
+            ?? true
     }
     private var backgroundMenuItem: NSMenuItem?
     private var notificationsMenuItem: NSMenuItem?
@@ -39,13 +39,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var quickEditor: QuickEditController?
     private var queuedNativeTargets: [UUID: RequestTarget] = [:]
     private var panel: CommandPanel!
-    private var island: IslandPanel!
+    private var island: IslandPanel?
     private var resultPanel: ResultPanel!
     private lazy var workspace = WorkspaceController(model: .shared)
     private var workspaceRuntime: WorkspaceRuntime!
     private let playbackMonitor = PlaybackMonitor()
     private var playbackItem: NSMenuItem?
-    private var notchEnabled: Bool { !PlaybackMode.enabled && !UserDefaults.standard.bool(forKey: "hideChatNotch") }
     private var hotKey: HotKey?
     private var talkHotKey: PushToTalkHotKey?
     /// fn+⌃: plain dictation. Hold and speak (or tap to start, tap to stop); the words are typed where the cursor is.
@@ -190,7 +189,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         panel = CommandPanel(agent: agent, voice: voice, onMic: { [weak self] in self?.toggleMic() },
                              onWatch: { [weak self] in self?.startWatching() },
                              onCircle: { [weak self] in self?.startCircling() })
-        island = IslandPanel(agent: agent, voice: voice)
+        if !companionEnabled { island = IslandPanel(agent: agent, voice: voice) }
         resultPanel = ResultPanel(agent: agent)
         agent.onResult = { [weak self] in
             guard let self, let result = self.agent.result else { return }
@@ -199,7 +198,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         // Review before submit: the form's answers come up in the bar; it goes away once the user decides.
         UI.agent = agent
-        UI.present = { [weak self] in self?.panel.showCentered(); self?.island.show() }
+        UI.present = { [weak self] in self?.panel.showCentered(); self?.island?.show() }
         UI.dismiss = { [weak self] in self?.panel.orderOut(nil) }
         // A plain kill (an update, a rebuild, logging out) quits like ⌘Q, so the hidden screen is emptied first.
         signal(SIGTERM, SIG_IGN)
@@ -243,7 +242,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Notifier.onOpen = { [weak self] question, run in
             guard let self else { return }
             if question, let run, let job = BrowserJobs.shared.jobs.first(where: { $0.id == run }) { BrowserJobs.shared.details(job); return }
-            if question || self.agent.question != nil { self.panel.showCentered(); self.island.show() }
+            if question || self.agent.question != nil { self.panel.showCentered(); self.island?.show() }
             else { AgentScreenView.shared.show() }
         }
         configureRunSupervisor()
@@ -286,13 +285,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Clipboard.start()
         workspaceRuntime = WorkspaceRuntime(main: agent, controller: workspace)
         DailyBriefCenter.shared.start()
-        island.chatNotchFrame = { [weak self] in self?.workspace.notchFrame }
-        workspace.onNotchFrameChange = { [weak self] in
-            if let island = self?.island, island.isVisible { island.reposition() }
-        }
         agent.addressWorkspace = { [weak self] in self?.workspaceRuntime.address($0) ?? false }
         WorkspaceModel.shared.openSettings = { [weak self] in self?.showSettings() }
-        if notchEnabled { workspace.startNotch() }
         startScheduler()
 
         TaskStore.shared.recoveryBlock = { [weak self] item in
@@ -365,7 +359,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             StepUndo.shared.clear()
             // Keystrokes must reach the target app, and clicks must not land on our windows.
             self.panel.orderOut(nil)
-            if !self.notchEnabled || TaskStore.shared.record(self.agent.taskRecordID)?.workspaceID == nil { self.island.show() }
+            self.island?.show()
         }
         agent.onFinish = { [weak self] answer, ok in
             guard let self else { return }
@@ -373,8 +367,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             DispatchQueue.main.async { [weak self] in self?.startNextNativeRequest() }
             UI.cancelReview()
             self.setStatusIcon(running: false)
-            if self.notchEnabled, TaskStore.shared.record(self.agent.taskRecordID)?.workspaceID != nil { self.island.hide() }
-            else { self.island.show(for: 4.5) }
+            self.island?.show(for: 4.5)
             let spoken = self.spokenTask != nil && self.spokenTask == self.agent.taskRecordID
             self.spokenTask = nil
             // Stopped by the user: bring the bar back so they can say what to do differently ("no, the other one").
@@ -398,13 +391,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.superviseMainQuestion()
             // A background run asks through a notification instead: the bar would take the user's focus.
             if self.agent.runBackground {
-                if !self.notchEnabled || TaskStore.shared.record(self.agent.taskRecordID)?.workspaceID == nil { self.island.show() }
+                self.island?.show()
                 return
             }
             if self.panel.isVisible && self.agent.newTaskMode { return }
             self.agent.newTaskMode = false
             self.panel.showCentered()
-            self.island.show()
+            self.island?.show()
         }
         agent.onAnswered = { [weak self] in
             guard let self else { return }
@@ -419,7 +412,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if self.dictating {
                 self.dictating = false
                 self.dictateStarted = nil
-                self.island.hide()
+                self.island?.hide()
                 self.typeDictation(text)
                 return
             }
@@ -436,7 +429,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.agent.addContext(text)
             } else if followUp, Router.isDismissal(text) {
                 self.agent.continuation = nil
-                self.island.hide()
+                self.island?.hide()
             } else {
                 self.agent.submit(text)
             }
@@ -449,7 +442,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.dictateStarted = nil
             if !self.agent.isRunning { self.agent.continuation = nil }
             self.buddy.mood = .idle
-            self.island.hide()
+            self.island?.hide()
         }
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -499,7 +492,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         playbackMonitor.changed = { [weak self] in self?.applyPlaybackMode() }
         let preferences = group("Preferences", "slider.horizontal.3", in: menu)
         entry("Voice & Playback…", "speaker.wave.2", #selector(showVoice), in: preferences)
-        entry("Interactive Notch", "menubar.rectangle", #selector(toggleChatNotch(_:)), in: preferences).state = UserDefaults.standard.bool(forKey: "hideChatNotch") ? .off : .on
         let memory = group("Memory & Profile", "person.crop.circle", in: menu)
         entry("Edit Memory…", "note.text", #selector(openMemory), in: memory)
         entry("Tidy Memory", "sparkles", #selector(tidyMemory), in: memory)
@@ -1056,7 +1048,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self else { return }
             Recorder.shared.start()
             self.setStatusIcon(running: true)
-            self.island.show()
+            self.island?.show()
             self.buddy.bubble("watching…", for: 2)
         }
     }
@@ -1064,7 +1056,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func stopWatching() {
         let recording = Recorder.shared.stop()
         setStatusIcon(running: false)
-        island.hide()
+        island?.hide()
         panel.showCentered()
         Task { await Skills.shared.learn(from: recording) }
     }
@@ -1290,7 +1282,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.rememberTarget()
                 self.panel.orderOut(nil)
                 self.startListening(autoStop: false)
-                self.island.show()
+                self.island?.show()
             }
         }
     }
@@ -1300,7 +1292,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         holdTimer?.invalidate()
         if holdToTalk {
             voice.cancel()
-            island.hide()
+            island?.hide()
             buddy.mood = agent.isRunning ? .acting : .idle
         }
         pressedAt = nil
@@ -1313,7 +1305,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard pressedAt != nil else { return }
         if holdToTalk {
             voice.stop()
-            if voice.transcript.isEmpty { island.hide(); buddy.mood = .idle }
+            if voice.transcript.isEmpty { island?.hide(); buddy.mood = .idle }
         } else {
             togglePanel()
         }
@@ -1355,7 +1347,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             holdTimer?.invalidate()
             if holdToTalk {
                 voice.cancel()
-                island.hide()
+                island?.hide()
                 buddy.mood = agent.isRunning ? .acting : .idle
             }
             pressedAt = nil
@@ -1383,7 +1375,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         dictating = true
         dictateStarted = Date()
         dictationTarget = UserDefaults.standard.bool(forKey: "reviewDictation") ? nil : DictationTarget.capture()
-        island.show()
+        island?.show()
         startListening(autoStop: false)
     }
 
@@ -1408,7 +1400,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         dictateStarted = nil
         dictationTarget = nil
         voice.cancel()
-        island.hide()
+        island?.hide()
         buddy.mood = agent.isRunning ? .acting : .idle
     }
 
@@ -1436,13 +1428,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         rememberTarget()
         panel.orderOut(nil)
         startListening(autoStop: false)
-        island.show()
+        island?.show()
     }
 
     private func dedicatedTalkUp() {
         guard holdToTalk else { return }
         voice.stop()
-        if voice.transcript.isEmpty { island.hide(); buddy.mood = .idle }
+        if voice.transcript.isEmpty { island?.hide(); buddy.mood = .idle }
         pressedAt = nil
         holdToTalk = false
     }
@@ -1469,7 +1461,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                   History.shared.entries.contains(where: { $0.id == entry.id }) else { return }
             self.agent.continuation = entry
             self.followUpOpen = true
-            self.island.show()
+            self.island?.show()
             self.buddy.mood = .listening
             self.voice.start(autoStop: true, giveUpAfter: 5)
         }
@@ -1606,7 +1598,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         rememberTarget()
         if let selected = agent.selectedText, !agent.isRunning, let target = DictationTarget.capture(),
            target.matchesSelection(selected, app: agent.targetApp) { editTarget = target }
-        island.hide()
+        island?.hide()
         panel.showCentered()
     }
 
@@ -1659,7 +1651,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func applyPlaybackMode() {
         let enabled = PlaybackMode.enabled
         updatePlaybackMenu()
-        workspace.setNotchEnabled(notchEnabled)
         companion?.placeBubble()
         if enabled {
             let live = LiveCompanion.shared
@@ -1670,13 +1661,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             island?.hide()
             WorkingBadge.shared.hide()
         }
-    }
-
-    @objc private func toggleChatNotch(_ item: NSMenuItem) {
-        let enabled = UserDefaults.standard.bool(forKey: "hideChatNotch")
-        UserDefaults.standard.set(!enabled, forKey: "hideChatNotch")
-        item.state = enabled ? .on : .off
-        workspace.setNotchEnabled(notchEnabled)
     }
 
     @objc func showTasks() { TasksPanel.shared.show() }

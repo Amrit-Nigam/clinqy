@@ -24,16 +24,6 @@ final class WorkspaceController: NSObject, ObservableObject, NSWindowDelegate {
         destination = .talk
         present()
     }
-    private lazy var notch = WorkspaceNotchController(model: model) { [weak self] id in
-        if let id { self?.model.select(id) }
-        self?.show()
-    }
-    var notchFrame: NSRect? { notch.visibleFrame }
-    var onNotchFrameChange: () -> Void {
-        get { notch.onFrameChange }
-        set { notch.onFrameChange = newValue }
-    }
-
     init(model: WorkspaceModel) {
         self.model = model
         super.init()
@@ -80,7 +70,6 @@ final class WorkspaceController: NSObject, ObservableObject, NSWindowDelegate {
                 return false
             }
             talk?.suspend()
-            notch.collapse()
             return ScreenTextController.shared.start(self, question: text)
         case .today: showToday()
         case .saved: showSaved()
@@ -88,14 +77,6 @@ final class WorkspaceController: NSObject, ObservableObject, NSWindowDelegate {
             if savedDraft != nil && !text.isEmpty { showSaved(); return false }
             showSaved(SavedDraft(text: text))
         case .chats: show()
-        case .notch:
-            if !text.isEmpty {
-                guard model.create(name: "New chat", instructions: "", memory: "", mode: .ask, starter: text) else {
-                    show()
-                    return false
-                }
-            }
-            focusNotch()
         case .schedule: showSchedules(draft: ScheduleDraft(request: text))
         case .talk:
             if !text.isEmpty {
@@ -112,17 +93,6 @@ final class WorkspaceController: NSObject, ObservableObject, NSWindowDelegate {
         case .telegram: showTelegram()
         }
         return true
-    }
-
-    func focusNotch() {
-        guard !Safety.screenLocked else { return }
-        // Let the command panel finish returning focus before making the notch key.
-        DispatchQueue.main.async { [weak self] in
-            guard let self, !Safety.screenLocked else { return }
-            guard self.notch.visibleFrame != nil else { self.show(); return }
-            self.notch.focusComposer()
-            if !self.notch.interactive { self.show() }
-        }
     }
 
     func showSaved(_ draft: SavedDraft? = nil) {
@@ -162,11 +132,8 @@ final class WorkspaceController: NSObject, ObservableObject, NSWindowDelegate {
         Voice.shared.cancelDraft()
         model.isVisible = false
         window?.orderOut(nil)
-        notch.collapse()
     }
 
-    func startNotch() { notch.start() }
-    func setNotchEnabled(_ enabled: Bool) { notch.setEnabled(enabled) }
 
     func windowWillClose(_ notification: Notification) {
         talk?.suspend()
@@ -214,7 +181,6 @@ final class WorkspaceController: NSObject, ObservableObject, NSWindowDelegate {
             workspace.delegate = self
             window = workspace
         }
-        notch.collapse()
         if window?.isMiniaturized == true { window?.deminiaturize(nil) }
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
@@ -412,7 +378,10 @@ private struct WorkspaceRootView: View {
             }
             Button("Open Saved") { controller.showSaved() }
                 .keyboardShortcut("3", modifiers: .command).hidden()
-            Button("Focus notch") { controller.focusNotch() }
+            Button("Open menu bar buddy") {
+                if let app = NSApp.delegate as? AppDelegate, app.hasCompanion { app.showCompanion() }
+                else { controller.show() }
+            }
                 .keyboardShortcut("j", modifiers: .command).hidden()
         }
     }
